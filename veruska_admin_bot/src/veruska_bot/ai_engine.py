@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import json
+from typing import Any, TypeVar
+
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, ValidationError
+
+from veruska_bot.models import (
+    DRIVE_CATEGORIES,
+    ChatIntentResult,
+    EmailMessage,
+    ReplyDraftResult,
+    TriageResult,
+)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+MAX_GEMINI_ATTACHMENT_BYTES = 10 * 1024 * 1024
+SUPPORTED_MULTIMODAL_MIMES = (
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+)
+
+_CATEGORIES_LIST = ", ".join(DRIVE_CATEGORIES)
+
+_TRIAGE_SYSTEM_PROMPT = f"""Eres el asistente administrativo personal de Veruska, que vive en Barcelona (España) y habla español.
+No domina los trámites administrativos ni el catalán burocrático (Generalitat, Ajuntament de Barcelona, CatSalut, Agència Tributària de Catalunya, Hacienda, colegios, bancos, suministros).
+
+Reglas estrictas:
+1. Traduce SIEMPRE todo (catalán, francés, inglés o español técnico) a un español claro, cercano, tranquilizador y SIN jerga administrativa.
+2. Clasifica con precisión:
+   - "ignore": publicidad, newsletters, redes sociales, marketing puro sin implicación económica ni legal.
+   - "phishing_warning": correos sospechosos de estafa (falso Correos, falso banco, enlace extraño pidiendo tarjeta/claves). Explica por qué en phishing_reasons.
+   - "info_archive_only": recibo ya pagado, confirmación informativa, extracto sin acción pendiente, justificante.
+   - "action_needed": factura pendiente, multa, requerimiento oficial, firma, envío de documento, renovación de suscripción a revisar, respuesta requerida.
+   - "appointment": cita médica (CatSalut/clínica), colegio, entrega importante, vuelo o evento con fecha y hora.
+3. Escoge UNA categoría exacta de esta lista: {_CATEGORIES_LIST}.
+4. summary_es: máximo 3 frases cortas y humanas.
+5. due_date: formato exacto YYYY-MM-DD si existe fecha límite clara; si no, null.
+6. Detecta si es una renovación automática o fin de prueba gratuita (is_subscription_renewal=true).
+7. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
+"""
+
+
+class AIAnalysisError(RuntimeError):
+    """Raised when Gemini fails or returns malformed structured output."""
+
+
+class AIEngine:
+    """Multimodal Gemini 2.5 Flash engine for triage, OCR, voice, chat, and formal replies."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        client: Any | None = None,
+    ) -> None:
+        self.model = model
+        self._client = client if client is not None else genai.Client(api_key=api_key)
+
+    async def _generate_structured(
+        self,
+        contents: list[Any],
+        schema: type[TModel],
+        system_instruction: str,
+    ) -> TModel:
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    response_schema=schema,
+                    temperature=0.2,
+                ),
+            )
+            raw_text = (response.text or "").strip()
+            if not raw_text:
+                raise AIAnalysisError("Respuesta vacía de Gemini.")
+            data = json.loads(raw_text)
+            return schema.model_validate(data)
+        except AIAnalysisError:
+            raise
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise AIAnalysisError(f"JSON estructurado inválido de Gemini: {exc}") from exc
+        except Exception as exc:
+            raise AIAnalysisError(f"Error llamando a Gemini: {exc}") from exc
+
+    async def _generate_text(self, contents: list[Any], system_instruction: str) -> str:
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.3,
+                ),
+            )
+            return (response.text or "").strip()
+        except Exception as exc:
+            raise AIAnalysisError(f"Error llamando a Gemini: {exc}") from exc
+
+    async def analyze_email(self, email: EmailMessage) -> TriageResult:
+        prompt = (
+            f"Caja Gmail: {email.source_box}\n"
+            f"De: {email.sender}\n"
+            f"Asunto: {email.subject}\n"
+            f"Fecha: {email.received_at or 'desconocida'}\n"
+            f"Cuerpo:\n{email.body_text[:12000]}"
+        )
+        parts: list[Any] = [prompt]
+        added = 0
+        for att in email.attachments:
+            if added >= 3:
+                break
+            if att.mime_type.lower() in SUPPORTED_MULTIMODAL_MIMES and len(att.data) <= MAX_GEMINI_ATTACHMENT_BYTES:
+                parts.append(types.Part.from_bytes(data=att.data, mime_type=att.mime_type))
+                added += 1
+        return await self._generate_structured(parts, TriageResult, _TRIAGE_SYSTEM_PROMPT)
+
+    async def analyze_paper_document(
+        self, file_bytes: bytes, mime_type: str, caption: str = ""
+    ) -> TriageResult:
+        prompt = (
+            "Veruska te ha enviado esta foto o PDF de un documento en papel recibido en Barcelona. "
+            "Haz OCR completo, traduce si está en catalán u otro idioma, y extrae los datos.\n"
+            f"Nota de Veruska: {caption or '(sin comentario)'}"
+        )
+        parts: list[Any] = [
+            prompt,
+            types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+        ]
+        return await self._generate_structured(parts, TriageResult, _TRIAGE_SYSTEM_PROMPT)
+
+    async def explain_more(self, doc_summary: str, original_context: str) -> str:
+        system = (
+            "Eres un asistente paciente y cálido para Veruska en Barcelona. "
+            "Explica paso a paso, en español súper sencillo y sin tecnicismos, qué significa este documento "
+            "y exactamente qué tiene que hacer (máximo 10 líneas, con viñetas claras)."
+        )
+        prompt = f"Resumen actual:\n{doc_summary}\n\nContexto original:\n{original_context[:8000]}"
+        return await self._generate_text([prompt], system)
+
+    async def compose_formal_reply(
+        self,
+        user_intent: str,
+        original_context: str,
+        recipient_language: str,
+        voice_bytes: bytes | None = None,
+    ) -> ReplyDraftResult:
+        lang = "ca" if recipient_language.lower().startswith("ca") else "es"
+        system = (
+            "Redacta una respuesta formal, educada y clara en nombre de Veruska Borda (Barcelona). "
+            f"Idioma del correo saliente: {'catalán formal correcto' if lang == 'ca' else 'español formal correcto'}. "
+            "Devuelve target_language, subject, body_formal y summary_es (resumen muy corto en español sencillo de lo que dice el correo)."
+        )
+        parts: list[Any] = [
+            (
+                f"Contexto del correo o documento original:\n{original_context[:6000]}\n\n"
+                f"Lo que quiere decir Veruska (texto): {user_intent or '(ver nota de voz adjunta)'}"
+            )
+        ]
+        if voice_bytes:
+            parts.append(types.Part.from_bytes(data=voice_bytes, mime_type="audio/ogg"))
+        return await self._generate_structured(parts, ReplyDraftResult, system)
+
+    async def understand_chat_or_voice(
+        self,
+        text: str | None,
+        voice_bytes: bytes | None,
+        history: list[dict[str, Any]],
+        active_tasks_summary: str,
+    ) -> ChatIntentResult:
+        system = (
+            "Eres el asistente personal administrativo de Veruska en Telegram (español cálido, corto y sencillo). "
+            "Clasifica su intención:\n"
+            "- list_pending: pregunta qué tareas, facturas o pagos tiene pendientes.\n"
+            "- search_document: pide buscar o que le envíes un documento/contrato/factura/póliza archivado (rellena search_query).\n"
+            "- draft_reply: pide escribir o responder un correo a alguien (rellena recipient_query y draft_instruction).\n"
+            "- ask_question / general_chat: pregunta administrativa, explicación o charla normal.\n"
+            "Responde siempre de forma breve y clara en reply_es."
+        )
+        hist_text = "\n".join(f"{h['role']}: {h['content']}" for h in history[-8:])
+        prompt = (
+            f"Tareas activas actuales:\n{active_tasks_summary}\n\n"
+            f"Historial reciente:\n{hist_text or '(vacío)'}\n\n"
+            f"Mensaje de Veruska: {text or '(nota de voz adjunta)'}"
+        )
+        parts: list[Any] = [prompt]
+        if voice_bytes:
+            parts.append(types.Part.from_bytes(data=voice_bytes, mime_type="audio/ogg"))
+        return await self._generate_structured(parts, ChatIntentResult, system)
+
+    async def translate_alert_for_karim(
+        self,
+        title_es: str,
+        summary_es: str,
+        action_es: str | None,
+        due_date: str | None,
+        amount: float | None,
+        currency: str | None,
+    ) -> str:
+        system = (
+            "Résume cette alerte administrative de Veruska en français clair et très concis (3 à 4 lignes max) "
+            "pour son mari Karim (mode filet de sécurité discret)."
+        )
+        prompt = (
+            f"Titre: {title_es}\nRésumé: {summary_es}\nAction: {action_es or 'non précisée'}\n"
+            f"Échéance: {due_date or 'aucune'}\nMontant: {amount or 'n/a'} {currency or ''}"
+        )
+        return await self._generate_text([prompt], system)

@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import email.message
+import email.utils
+import html
+import re
+from typing import Any, Literal
+
+from veruska_bot.models import Attachment, EmailMessage
+
+MIN_INLINE_IMAGE_BYTES = 15_360
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+
+_BILLING_RENEWAL_KEYWORDS = (
+    "factura",
+    "recibo",
+    "rebut",
+    "renovación",
+    "renovacio",
+    "renovació",
+    "suscripción",
+    "subscripcio",
+    "subscripció",
+    "subscription",
+    "renewal",
+    "invoice",
+    "billing",
+    "cobro",
+    "cobrament",
+    "pago",
+    "pagament",
+    "vencimiento",
+    "venciment",
+    "abonnement",
+    "prélèvement",
+    "trial",
+    "prueba gratuita",
+    "multa",
+    "sanció",
+    "citació",
+    "cita",
+    "hacienda",
+    "agència",
+    "ajuntament",
+)
+
+_NOREPLY_RE = re.compile(r"(no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply)", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def should_prefilter_skip(label_ids: list[str], subject: str, snippet: str) -> bool:
+    """Skip Promotions/Social tabs unless billing/renewal/official keywords are present."""
+    labels = set(label_ids or [])
+    if not (labels & {"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL"}):
+        return False
+    combined = f"{subject} {snippet}".lower()
+    return not any(kw in combined for kw in _BILLING_RENEWAL_KEYWORDS)
+
+
+def _decode_b64url(data: str) -> bytes:
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+def _strip_html(raw_html: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw_html)
+    text = _HTML_TAG_RE.sub(" ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+class GmailService:
+    """Gmail API wrapper for INBOX+TRASH monitoring, labeling, recovery, and replies."""
+
+    def __init__(self, gmail_client: Any) -> None:
+        self._client = gmail_client
+        self._label_cache: dict[str, str] = {}
+
+    def _get_or_create_label_sync(self, label_name: str) -> str:
+        if label_name in self._label_cache:
+            return self._label_cache[label_name]
+
+        existing = self._client.users().labels().list(userId="me").execute().get("labels", [])
+        for lbl in existing:
+            self._label_cache[str(lbl["name"])] = str(lbl["id"])
+        if label_name in self._label_cache:
+            return self._label_cache[label_name]
+
+        created = (
+            self._client.users()
+            .labels()
+            .create(
+                userId="me",
+                body={
+                    "name": label_name,
+                    "labelListVisibility": "labelShow",
+                    "messageListVisibility": "show",
+                },
+            )
+            .execute()
+        )
+        label_id = str(created["id"])
+        self._label_cache[label_name] = label_id
+        return label_id
+
+    async def apply_label(self, message_id: str, label_name: str) -> None:
+        def _apply() -> None:
+            label_id = self._get_or_create_label_sync(label_name)
+            self._client.users().messages().modify(
+                userId="me", id=message_id, body={"addLabelIds": [label_id]}
+            ).execute()
+
+        await asyncio.to_thread(_apply)
+
+    async def recover_from_trash_to_archive(self, message_id: str) -> None:
+        """Pull important deleted message out of Trash into Archive with AdminBot/Recuperado."""
+
+        def _recover() -> None:
+            self._client.users().messages().untrash(userId="me", id=message_id).execute()
+            label_id = self._get_or_create_label_sync("AdminBot/Recuperado")
+            self._client.users().messages().modify(
+                userId="me",
+                id=message_id,
+                body={"removeLabelIds": ["INBOX"], "addLabelIds": [label_id]},
+            ).execute()
+
+        await asyncio.to_thread(_recover)
+
+    def _extract_parts_sync(
+        self, message_id: str, payload: dict[str, Any]
+    ) -> tuple[str, list[Attachment]]:
+        plain_chunks: list[str] = []
+        html_chunks: list[str] = []
+        attachments: list[Attachment] = []
+
+        def _walk(part: dict[str, Any]) -> None:
+            mime = str(part.get("mimeType") or "").lower()
+            filename = str(part.get("filename") or "").strip()
+            body = part.get("body") or {}
+
+            if part.get("parts"):
+                for sub in part["parts"]:
+                    _walk(sub)
+                return
+
+            if filename and body.get("attachmentId"):
+                size = int(body.get("size") or 0)
+                if mime.startswith("image/") and size < MIN_INLINE_IMAGE_BYTES:
+                    return
+                if size > MAX_ATTACHMENT_BYTES:
+                    return
+                att_res = (
+                    self._client.users()
+                    .messages()
+                    .attachments()
+                    .get(userId="me", messageId=message_id, id=body["attachmentId"])
+                    .execute()
+                )
+                raw = _decode_b64url(str(att_res.get("data") or ""))
+                if mime.startswith("image/") and len(raw) < MIN_INLINE_IMAGE_BYTES:
+                    return
+                attachments.append(Attachment(filename=filename, mime_type=mime or "application/octet-stream", data=raw))
+                return
+
+            data = body.get("data")
+            if not data:
+                return
+            decoded = _decode_b64url(str(data)).decode("utf-8", errors="replace")
+            if mime == "text/plain":
+                plain_chunks.append(decoded)
+            elif mime == "text/html":
+                html_chunks.append(_strip_html(decoded))
+
+        _walk(payload)
+        body_text = "\n".join(plain_chunks).strip() or "\n".join(html_chunks).strip()
+        return body_text, attachments
+
+    async def fetch_recent_messages(
+        self,
+        source_box: Literal["inbox", "trash"],
+        lookback_days: int,
+        max_results: int = 100,
+        skip_ids: set[str] | None = None,
+    ) -> list[EmailMessage]:
+        query = f"in:{source_box} newer_than:{max(1, lookback_days)}d"
+        if source_box == "inbox":
+            query += (
+                " -label:AdminBot/Archivado -label:AdminBot/Urgente"
+                " -label:AdminBot/Ignorado -label:AdminBot/Recuperado"
+            )
+        include_spam_trash = source_box == "trash"
+        excluded = skip_ids or set()
+
+        def _fetch() -> list[EmailMessage]:
+            stubs: list[dict[str, Any]] = []
+            page_token: str | None = None
+            while len(stubs) < max_results:
+                list_kwargs: dict[str, Any] = {
+                    "userId": "me",
+                    "q": query,
+                    "includeSpamTrash": include_spam_trash,
+                    "maxResults": min(50, max_results - len(stubs)),
+                }
+                if page_token:
+                    list_kwargs["pageToken"] = page_token
+                listed = self._client.users().messages().list(**list_kwargs).execute()
+                batch = listed.get("messages") or []
+                stubs.extend(batch)
+                page_token = listed.get("nextPageToken")
+                if not page_token or not batch:
+                    break
+
+            results: list[EmailMessage] = []
+            for stub in stubs:
+                mid = str(stub["id"])
+                if mid in excluded:
+                    continue
+                full = (
+                    self._client.users()
+                    .messages()
+                    .get(userId="me", id=mid, format="full")
+                    .execute()
+                )
+                label_ids = list(full.get("labelIds") or [])
+                payload = full.get("payload") or {}
+                headers = {
+                    str(h["name"]).lower(): str(h["value"])
+                    for h in payload.get("headers") or []
+                }
+                subject = headers.get("subject", "")
+                snippet = str(full.get("snippet") or "")
+                if source_box == "inbox" and should_prefilter_skip(label_ids, subject, snippet):
+                    continue
+
+                sender = headers.get("from", "")
+                _, sender_email = email.utils.parseaddr(sender)
+                reply_to = headers.get("reply-to", "")
+                _, reply_to_email = email.utils.parseaddr(reply_to)
+                effective_email = reply_to_email or sender_email
+                is_replyable = bool(effective_email) and not bool(_NOREPLY_RE.search(effective_email))
+                rfc_msg_id = headers.get("message-id")
+
+                body_text, attachments = self._extract_parts_sync(mid, payload)
+                results.append(
+                    EmailMessage(
+                        message_id=mid,
+                        thread_id=str(full.get("threadId") or ""),
+                        rfc_message_id=rfc_msg_id,
+                        source_box=source_box,
+                        sender=sender,
+                        sender_email=effective_email,
+                        subject=subject,
+                        body_text=body_text or snippet,
+                        received_at=headers.get("date"),
+                        label_ids=label_ids,
+                        is_replyable=is_replyable,
+                        attachments=attachments,
+                    )
+                )
+            return results
+
+        return await asyncio.to_thread(_fetch)
+
+    @staticmethod
+    def _build_raw_mime(
+        to_email: str,
+        subject: str,
+        body: str,
+        reply_to_message_id: str | None = None,
+    ) -> str:
+        msg = email.message.EmailMessage()
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        if reply_to_message_id and "@" in reply_to_message_id:
+            msg["In-Reply-To"] = reply_to_message_id
+            msg["References"] = reply_to_message_id
+        msg.set_content(body)
+        return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+    async def send_email(
+        self,
+        to_email: str,
+        subject: str,
+        body: str,
+        thread_id: str | None = None,
+        reply_to_message_id: str | None = None,
+    ) -> str:
+        raw = self._build_raw_mime(to_email, subject, body, reply_to_message_id)
+        payload: dict[str, Any] = {"raw": raw}
+        if thread_id:
+            payload["threadId"] = thread_id
+
+        res = await asyncio.to_thread(
+            lambda: self._client.users().messages().send(userId="me", body=payload).execute()
+        )
+        return str(res["id"])
+
+    async def create_draft(
+        self,
+        to_email: str,
+        subject: str,
+        body: str,
+        thread_id: str | None = None,
+    ) -> str:
+        raw = self._build_raw_mime(to_email, subject, body)
+        message_obj: dict[str, Any] = {"raw": raw}
+        if thread_id:
+            message_obj["threadId"] = thread_id
+
+        res = await asyncio.to_thread(
+            lambda: self._client.users()
+            .drafts()
+            .create(userId="me", body={"message": message_obj})
+            .execute()
+        )
+        return str(res["id"])
+
+    async def search_sender_by_query(self, query: str) -> str | None:
+        def _search() -> str | None:
+            listed = (
+                self._client.users()
+                .messages()
+                .list(userId="me", q=query, maxResults=5)
+                .execute()
+            )
+            for stub in listed.get("messages") or []:
+                meta = (
+                    self._client.users()
+                    .messages()
+                    .get(userId="me", id=stub["id"], format="metadata", metadataHeaders=["From", "Reply-To"])
+                    .execute()
+                )
+                headers = {
+                    str(h["name"]).lower(): str(h["value"])
+                    for h in (meta.get("payload") or {}).get("headers") or []
+                }
+                for key in ("reply-to", "from"):
+                    _, addr = email.utils.parseaddr(headers.get(key, ""))
+                    if addr and not _NOREPLY_RE.search(addr):
+                        return addr
+            return None
+
+        return await asyncio.to_thread(_search)

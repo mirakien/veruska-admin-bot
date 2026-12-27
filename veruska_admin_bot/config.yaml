@@ -1,0 +1,37 @@
+name: "Assistant Admin Veruska"
+version: "0.1.0"
+slug: "veruska_admin_bot"
+description: "Assistant personnel administratif Telegram pour Veruska (Barcelone) avec traduction catalan/espagnol, archivage Google Drive, filet anti-suppression Gmail et escalade discrète vers Karim."
+arch:
+  - aarch64
+  - amd64
+startup: application
+boot: auto
+init: false
+homeassistant_api: true
+map:
+  - addon_config:rw
+options:
+  telegram_bot_token: ""
+  veruska_telegram_id: 0
+  karim_telegram_id: 0
+  gemini_api_key: ""
+  gemini_model: "gemini-2.5-flash"
+  google_token_json: ""
+  ha_todo_entity: "todo.cosas_que_hacer_urgente"
+  enable_alexa_alerts: false
+  ha_alexa_notify_service: ""
+  karim_weekly_digest: true
+  initial_lookback_days: 7
+schema:
+  telegram_bot_token: password
+  veruska_telegram_id: int
+  karim_telegram_id: int
+  gemini_api_key: password
+  gemini_model: str
+  google_token_json: password?
+  ha_todo_entity: str
+  enable_alexa_alerts: bool
+  ha_alexa_notify_service: str?
+  karim_weekly_digest: bool
+  initial_lookback_days: int(1,30)

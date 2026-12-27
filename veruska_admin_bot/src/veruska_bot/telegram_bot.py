@@ -1,0 +1,823 @@
+from __future__ import annotations
+
+import io
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from veruska_bot.ai_engine import AIAnalysisError, AIEngine
+from veruska_bot.config import Settings
+from veruska_bot.db import Database
+from veruska_bot.drive_archiver import DriveArchiver
+from veruska_bot.gmail_service import GmailService
+from veruska_bot.ha_bridge import HomeAssistantBridge
+from veruska_bot.models import TriageResult
+
+logger = logging.getLogger(__name__)
+
+
+def build_veruska_task_keyboard(task_id: int, can_reply: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("✅ Ya está hecho", callback_data=f"done:{task_id}"),
+            InlineKeyboardButton("⏰ En 3 días", callback_data=f"snooze:{task_id}"),
+        ],
+        [
+            InlineKeyboardButton("❓ Explícame mejor", callback_data=f"explain:{task_id}"),
+            InlineKeyboardButton(
+                "✍️ Responder" if can_reply else "✍️ Preparar texto",
+                callback_data=f"reply:{task_id}",
+            ),
+        ],
+        [
+            InlineKeyboardButton("📩 Pasar a Karim", callback_data=f"karim:{task_id}"),
+        ],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def build_phishing_keyboard(alert_id: str = "0") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🗑️ Ignorar (es estafa)", callback_data=f"scam_ign:{alert_id}"),
+                InlineKeyboardButton("📩 Que lo revise Karim", callback_data=f"scam_karim:{alert_id}"),
+            ]
+        ]
+    )
+
+
+def build_draft_keyboard(draft_id: int, has_email: bool) -> InlineKeyboardMarkup:
+    if has_email:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📤 Enviar email", callback_data=f"send:{draft_id}"),
+                    InlineKeyboardButton("📝 Guardar borrador", callback_data=f"draft:{draft_id}"),
+                ],
+                [
+                    InlineKeyboardButton("✏️ Cambiar algo", callback_data=f"edit:{draft_id}"),
+                    InlineKeyboardButton("❌ Cancelar", callback_data=f"cancel:{draft_id}"),
+                ],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✏️ Cambiar algo", callback_data=f"edit:{draft_id}"),
+                InlineKeyboardButton("❌ Cerrar", callback_data=f"cancel:{draft_id}"),
+            ]
+        ]
+    )
+
+
+def build_karim_escalation_keyboard(
+    task_id: int, document_id: int | None
+) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("✅ Je m'en occupe", callback_data=f"k_take:{task_id}"),
+            InlineKeyboardButton("⏰ Relancer Veruska demain", callback_data=f"k_remind:{task_id}"),
+        ]
+    ]
+    if document_id is not None:
+        rows.append([InlineKeyboardButton("📄 Voir le document", callback_data=f"k_doc:{document_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def format_veruska_card(
+    triage: TriageResult,
+    rescued_from_trash: bool = False,
+    calendar_added: bool = False,
+    is_phishing: bool = False,
+) -> str:
+    if is_phishing:
+        reasons = "\n".join(f"• {r}" for r in triage.phishing_reasons[:3]) or "• Correo sospechoso"
+        return (
+            f"🚨 POSIBLE ESTAFA — {triage.sender_org}\n\n"
+            f"💬 {triage.summary_es}\n"
+            f"⚠️ Por qué parece falso:\n{reasons}\n\n"
+            "👉 No hagas clic en ningún enlace ni pongas tus datos."
+        )
+
+    lines: list[str] = []
+    if rescued_from_trash:
+        lines.append("♻️ Vi que borraste este correo, pero parece importante, así que lo guardé por si acaso.\n")
+
+    icon = "📅" if triage.classification == "appointment" else ("🔔" if triage.is_subscription_renewal else "📄")
+    lines.append(f"{icon} {triage.title_es} — {triage.sender_org}")
+    lines.append(f"💬 {triage.summary_es}")
+    if triage.action_es:
+        lines.append(f"👉 Qué hacer: {triage.action_es}")
+
+    meta: list[str] = []
+    if triage.amount is not None:
+        meta.append(f"💰 {triage.amount:.2f} {triage.currency or 'EUR'}")
+    if triage.due_date:
+        meta.append(f"⏳ Antes del {triage.due_date}")
+    if meta:
+        lines.append(" · ".join(meta))
+
+    if triage.iban_or_payment_ref:
+        lines.append(f"🏦 Pago / Ref: {triage.iban_or_payment_ref}")
+    if calendar_added:
+        lines.append("📆 Añadido a tu Google Calendar con recordatorio.")
+
+    lines.append(f"📁 Guardado en Drive > {triage.category}")
+    return "\n".join(lines)
+
+
+class TelegramAssistant:
+    """Handles Veruska's Spanish UX and Karim's discreet French safety-net UX."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        gmail: GmailService | None,
+        drive: DriveArchiver | None,
+        ai: AIEngine,
+        ha: HomeAssistantBridge | None,
+        orchestrator: Any,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.gmail = gmail
+        self.drive = drive
+        self.ai = ai
+        self.ha = ha
+        self.orchestrator = orchestrator
+        # Pending interactive reply/edit context per user_id
+        self._pending_reply_task: dict[int, int] = {}
+        self._pending_edit_draft: dict[int, int] = {}
+        self._pending_manual_email_draft: dict[int, int] = {}
+        self._bot_ref: Any = None
+
+    def bind_bot(self, bot: Any) -> None:
+        self._bot_ref = bot
+
+    def _is_authorized(self, update: Update) -> int | None:
+        user = update.effective_user
+        if user is None or not self.settings.is_authorized_user(user.id):
+            return None
+        return user.id
+
+    def register_handlers(self, app: Application) -> None:
+        self.bind_bot(app.bot)
+        app.add_handler(CommandHandler("start", self.cmd_help))
+        app.add_handler(CommandHandler("ayuda", self.cmd_help))
+        app.add_handler(CommandHandler("pendientes", self.cmd_pendientes))
+        app.add_handler(CommandHandler("buscar", self.cmd_buscar))
+        app.add_handler(CommandHandler("resumen", self.cmd_resumen))
+        app.add_handler(CommandHandler("status", self.cmd_status))
+        app.add_handler(CallbackQueryHandler(self.handle_callback))
+        app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
+        app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
+
+    # --- Outbound notification hooks called by Orchestrator & Scheduler ---
+
+    async def send_veruska_new_item(
+        self,
+        triage: TriageResult,
+        task_id: int | None,
+        document_id: int | None,
+        rescued_from_trash: bool = False,
+        can_reply: bool = False,
+        is_phishing: bool = False,
+        calendar_added: bool = False,
+    ) -> None:
+        if not self._bot_ref:
+            return
+        text = format_veruska_card(
+            triage,
+            rescued_from_trash=rescued_from_trash,
+            calendar_added=calendar_added,
+            is_phishing=is_phishing,
+        )
+        if is_phishing:
+            kb = build_phishing_keyboard("0")
+        elif task_id is not None:
+            kb = build_veruska_task_keyboard(task_id, can_reply=can_reply)
+        else:
+            kb = None
+        await self._bot_ref.send_message(
+            chat_id=self.settings.veruska_telegram_id,
+            text=text,
+            reply_markup=kb,
+        )
+
+    async def send_veruska_reminder(self, task: dict[str, Any], stage: str) -> None:
+        if not self._bot_ref:
+            return
+        prefix_map = {
+            "INITIAL_ALERT": "📬 Correo llegado anoche (archivado en tu Drive)",
+            "D-7": "🗓️ Recordatorio suave (queda 1 semana)",
+            "D-3": "⏰ Recordatorio (quedan 3 días)",
+            "D-1": "⚠️ Recordatorio importante (vence mañana)",
+            "D0": "🚨 Vence HOY",
+            "OVERDUE": "🔴 Fecha límite pasada",
+            "SNOOZE_WAKEUP": "⏰ Me pediste que te lo recordara hoy",
+            "UNDATED-3D": "📌 Recordatorio pendiente",
+        }
+        prefix = prefix_map.get(stage, "⏰ Recordatorio")
+        due_str = f"\n⏳ Fecha límite: {task['due_date']}" if task.get("due_date") else ""
+        amt_str = f"\n💰 Importe: {task['amount']:.2f} {task.get('currency') or 'EUR'}" if task.get("amount") is not None else ""
+        text = f"{prefix}\n\n📄 {task['title_es']}\n💬 {task['description_es']}{amt_str}{due_str}"
+        doc = await self.db.get_document(int(task["document_id"])) if task.get("document_id") else None
+        can_reply = bool(doc and doc.get("contact_email"))
+        await self._bot_ref.send_message(
+            chat_id=self.settings.veruska_telegram_id,
+            text=text,
+            reply_markup=build_veruska_task_keyboard(int(task["id"]), can_reply=can_reply),
+        )
+
+    async def send_karim_alert(
+        self,
+        task: dict[str, Any] | None,
+        reason: str,
+        error_detail: str | None = None,
+        bot_override: Any = None,
+    ) -> None:
+        bot = bot_override or self._bot_ref
+        if not bot:
+            return
+        if reason == "health_watchdog":
+            await bot.send_message(
+                chat_id=self.settings.karim_telegram_id,
+                text=(
+                    "⚠️ Alerte santé du bot administratif Veruska\n\n"
+                    f"Problème détecté : {error_detail}\n"
+                    "Si le token Google a expiré, relancez `scripts/authorize_google.py`, "
+                    "mettez à jour `/addon_configs/local_veruska_admin_bot/google_token.json` et redémarrez l'add-on."
+                ),
+            )
+            return
+
+        if task is None:
+            return
+
+        try:
+            summary_fr = await self.ai.translate_alert_for_karim(
+                title_es=str(task["title_es"]),
+                summary_es=str(task["description_es"]),
+                action_es=str(task["description_es"]),
+                due_date=task.get("due_date"),
+                amount=task.get("amount"),
+                currency=task.get("currency"),
+            )
+        except AIAnalysisError:
+            summary_fr = f"{task['title_es']} — {task['description_es']}"
+
+        header = (
+            "📩 Veruska vous a transféré ce dossier"
+            if reason == "veruska_handoff"
+            else "🚨 Filet de sécurité — Échéance urgente sans réponse"
+        )
+        due_line = f"\n⏳ Échéance : {task['due_date']}" if task.get("due_date") else ""
+        amt_line = f"\n💰 Montant : {task['amount']:.2f} {task.get('currency') or 'EUR'}" if task.get("amount") is not None else ""
+        doc_id = int(task["document_id"]) if task.get("document_id") else None
+
+        await bot.send_message(
+            chat_id=self.settings.karim_telegram_id,
+            text=f"{header}\n\n{summary_fr}{amt_line}{due_line}",
+            reply_markup=build_karim_escalation_keyboard(int(task["id"]), doc_id),
+        )
+
+        # On explicit handoff, attach the original PDF/photo immediately so Karim has everything in one glance
+        if reason == "veruska_handoff" and doc_id is not None:
+            await self._send_document_attachment(bot, self.settings.karim_telegram_id, doc_id)
+
+    async def send_veruska_weekly_digest(self, weekly: dict[str, Any]) -> None:
+        if not self._bot_ref:
+            return
+        active = weekly.get("active_tasks") or []
+        archived = int(weekly.get("archived_count") or 0)
+        if active:
+            items = "\n".join(
+                f"• {t['title_es']}" + (f" (antes del {t['due_date']})" if t.get("due_date") else "")
+                for t in active[:10]
+            )
+        else:
+            items = "✨ ¡Todo al día! No tienes nada pendiente."
+        text = (
+            "🌙 Resumen tranquilo del domingo\n\n"
+            f"📁 Documentos guardados en tu Drive esta semana: {archived}\n\n"
+            f"📌 Pendientes:\n{items}"
+        )
+        await self._bot_ref.send_message(chat_id=self.settings.veruska_telegram_id, text=text)
+
+    async def send_karim_weekly_digest(self, weekly: dict[str, Any]) -> None:
+        if not self._bot_ref:
+            return
+        urgent = weekly.get("urgent_tasks") or []
+        archived = int(weekly.get("archived_count") or 0)
+        if urgent:
+            items = "\n".join(
+                f"• {t['title_es']}" + (f" (échéance {t['due_date']})" if t.get("due_date") else "")
+                for t in urgent[:10]
+            )
+            urgent_block = f"⚠️ Urgences encore ouvertes ({len(urgent)}) :\n{items}"
+        else:
+            urgent_block = "✅ Aucune urgence en attente."
+        text = (
+            "📊 Récap hebdo — Assistant Veruska\n\n"
+            f"📁 {archived} document(s) archivés cette semaine.\n"
+            f"{urgent_block}"
+        )
+        await self._bot_ref.send_message(chat_id=self.settings.karim_telegram_id, text=text)
+
+    async def _send_document_attachment(self, bot: Any, chat_id: int, doc_id: int) -> bool:
+        if self.drive is None:
+            return False
+        doc = await self.db.get_document(doc_id)
+        if not doc or not doc.get("drive_file_id"):
+            return False
+        try:
+            content, fname, _ = await self.drive.download_bytes(str(doc["drive_file_id"]))
+            bio = io.BytesIO(content)
+            bio.name = fname
+            await bot.send_document(chat_id=chat_id, document=bio, filename=fname, caption=f"📄 {doc['title']}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed sending Drive doc %s to %s: %s", doc_id, chat_id, exc)
+            return False
+
+    # --- Commands ---
+
+    async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        if uid == self.settings.karim_telegram_id:
+            await update.message.reply_text(
+                "👋 Mode filet de sécurité actif pour Karim.\n"
+                "Vous ne recevrez que les urgences non traitées, les dossiers transférés par Veruska et les alertes techniques.\n"
+                "Commande utile : /status"
+            )
+            return
+        await update.message.reply_text(
+            "👋 ¡Hola Veruska! Soy tu asistente administrativo.\n\n"
+            "• Guardo tus correos importantes y facturas en tu Google Drive automáticamente (aunque los borres).\n"
+            "• Traduzco todo lo que llega en catalán a español sencillo.\n"
+            "• Puedes enviarme una 📸 foto o PDF de cualquier carta en papel.\n"
+            "• Puedes enviarme un 🎤 mensaje de voz para preguntarme algo o redactar una respuesta.\n\n"
+            "Comandos rápidos: /pendientes · /buscar <palabra> · /resumen"
+        )
+
+    async def cmd_pendientes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        tasks = await self.db.list_active_tasks()
+        if not tasks:
+            await update.message.reply_text("✨ ¡No tienes nada pendiente! Todo está al día.")
+            return
+        lines = ["📌 Tus asuntos pendientes:\n"]
+        for t in tasks[:15]:
+            due = f" (antes del {t['due_date']})" if t.get("due_date") else ""
+            amt = f" · {t['amount']:.2f} {t.get('currency') or 'EUR'}" if t.get("amount") is not None else ""
+            lines.append(f"• {t['title_es']}{amt}{due}")
+        await update.message.reply_text("\n".join(lines))
+
+    async def cmd_buscar(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        query = " ".join(context.args or []).strip()
+        if not query:
+            await update.message.reply_text("Dime qué documento quieres buscar, por ejemplo: /buscar seguro")
+            return
+        await self._search_and_send_docs(update.message, context.bot, uid, query)
+
+    async def cmd_resumen(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        since = (datetime.now(ZoneInfo(self.settings.timezone)) - timedelta(days=7)).isoformat()
+        weekly = await self.db.get_weekly_stats(since)
+        if uid == self.settings.karim_telegram_id:
+            await self.send_karim_weekly_digest(weekly)
+        else:
+            await self.send_veruska_weekly_digest(weekly)
+
+    async def cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        last_ok = await self.db.get_state("last_healthy_poll") or "Pas encore effectué"
+        err_since = await self.db.get_state("poll_error_since") or ""
+        tasks = await self.db.list_active_tasks()
+        urgent_cnt = sum(1 for t in tasks if t["urgency"] in ("high", "critical"))
+        health = "🟢 OK" if not err_since else f"🔴 En erreur depuis {err_since}"
+        await update.message.reply_text(
+            f"🤖 Statut Assistant Veruska\n\n"
+            f"• Santé Google/Gmail : {health}\n"
+            f"• Dernier scan réussi : {last_ok}\n"
+            f"• Tâches actives : {len(tasks)} (dont {urgent_cnt} urgente(s))"
+        )
+
+    async def _search_and_send_docs(
+        self, message: Any, bot: Any, chat_id: int, query: str
+    ) -> None:
+        hits = await self.db.search_documents(query, limit=3)
+        if not hits:
+            await message.reply_text(f"No encontré ningún documento guardado para «{query}».")
+            return
+        await message.reply_text(f"Encontré {len(hits)} documento(s) para «{query}», te los envío ahora:")
+        for doc in hits:
+            sent = await self._send_document_attachment(bot, chat_id, int(doc["id"]))
+            if not sent:
+                await message.reply_text(f"📄 {doc['title']} ({doc['sender_org']}) — {doc['summary_es']}")
+
+    # --- Media, Voice & Text Handlers ---
+
+    async def handle_media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        await update.message.reply_text("🔍 Estoy leyendo el documento, un segundito...")
+        try:
+            if update.message.photo:
+                tg_file = await update.message.photo[-1].get_file()
+                file_bytes = bytes(await tg_file.download_as_bytearray())
+                mime_type, filename = "image/jpeg", "carta.jpg"
+            elif update.message.document:
+                tg_file = await update.message.document.get_file()
+                file_bytes = bytes(await tg_file.download_as_bytearray())
+                mime_type = update.message.document.mime_type or "application/pdf"
+                filename = update.message.document.file_name or "documento.pdf"
+            else:
+                return
+
+            now = datetime.now(ZoneInfo(self.settings.timezone))
+            result = await self.orchestrator.process_paper_document(
+                file_bytes=file_bytes,
+                mime_type=mime_type,
+                filename=filename,
+                caption=update.message.caption or "",
+                now=now,
+            )
+            triage: TriageResult = result["triage"]
+            card = format_veruska_card(triage, calendar_added=result["calendar_added"])
+            kb = (
+                build_veruska_task_keyboard(int(result["task_id"]), can_reply=result["can_reply"])
+                if result.get("task_id")
+                else None
+            )
+            await update.message.reply_text(card, reply_markup=kb)
+        except AIAnalysisError:
+            await update.message.reply_text(
+                "😅 No pude leer bien la foto. ¿Puedes intentar sacar otra con un poco más de luz?"
+            )
+        except Exception:
+            logger.exception("Error processing paper document")
+            await update.message.reply_text("Hubo un problema técnico al guardar el documento. Inténtalo de nuevo en un momento.")
+
+    async def handle_voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message or not update.message.voice:
+            return
+        tg_file = await update.message.voice.get_file()
+        voice_bytes = bytes(await tg_file.download_as_bytearray())
+        await self._process_user_input(update.message, context.bot, uid, text=None, voice_bytes=voice_bytes)
+
+    async def handle_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message or not update.message.text:
+            return
+        await self._process_user_input(update.message, context.bot, uid, text=update.message.text.strip(), voice_bytes=None)
+
+    async def _process_user_input(
+        self,
+        message: Any,
+        bot: Any,
+        uid: int,
+        text: str | None,
+        voice_bytes: bytes | None,
+    ) -> None:
+        # 1. If user is currently supplying a reply instruction for a task
+        if uid in self._pending_reply_task:
+            task_id = self._pending_reply_task.pop(uid)
+            await self._compose_and_show_draft(message, uid, task_id, text or "", voice_bytes)
+            return
+
+        # 2. If user is editing an existing draft
+        if uid in self._pending_edit_draft:
+            draft_id = self._pending_edit_draft.pop(uid)
+            await self._revise_and_show_draft(message, draft_id, text or "", voice_bytes)
+            return
+
+        # 3. General conversational intent via Gemini
+        active = await self.db.list_active_tasks()
+        tasks_summary = (
+            "\n".join(f"- {t['title_es']} (vence: {t.get('due_date') or 'sin fecha'})" for t in active[:10])
+            or "Ninguna tarea pendiente."
+        )
+        history = await self.db.get_conversation(uid, limit=12)
+        try:
+            intent_res = await self.ai.understand_chat_or_voice(text, voice_bytes, history, tasks_summary)
+        except AIAnalysisError:
+            await message.reply_text("Perdona, no te entendí bien. ¿Me lo puedes repetir?")
+            return
+
+        await self.db.append_conversation(uid, "user", text or "[nota de voz]")
+        await self.db.append_conversation(uid, "assistant", intent_res.reply_es)
+
+        if intent_res.intent == "search_document" and intent_res.search_query:
+            await self._search_and_send_docs(message, bot, uid, intent_res.search_query)
+            return
+
+        if intent_res.intent == "draft_reply":
+            await self._start_ad_hoc_draft(message, intent_res.recipient_query or "", intent_res.draft_instruction or text or "", voice_bytes)
+            return
+
+        await message.reply_text(intent_res.reply_es)
+
+    async def _compose_and_show_draft(
+        self, message: Any, uid: int, task_id: int, user_intent: str, voice_bytes: bytes | None
+    ) -> None:
+        task = await self.db.get_task(task_id)
+        doc = await self.db.get_document(int(task["document_id"])) if task and task.get("document_id") else None
+        context_text = f"{task['title_es']}\n{task['description_es']}\n{doc['searchable_text'] if doc else ''}" if task else ""
+        # Prefer persisted detected_language on the document; fallback to Catalan keywords only
+        recipient_lang = (doc.get("detected_language") if doc else None) or (
+            "ca"
+            if any(w in context_text.lower() for w in ("ajuntament", "generalitat", "gencat", "catalunya", "pagament"))
+            else "es"
+        )
+        try:
+            draft_res = await self.ai.compose_formal_reply(user_intent, context_text, recipient_lang, voice_bytes)
+        except AIAnalysisError:
+            await message.reply_text("No pude redactar el borrador. Dime en una frase qué quieres responder.")
+            return
+
+        to_email = doc.get("contact_email") if doc else None
+        draft_id = await self.db.create_draft_reply(
+            gmail_thread_id=doc.get("gmail_thread_id") if doc else None,
+            gmail_message_id=doc.get("rfc_message_id") if doc else None,
+            to_email=to_email,
+            subject=draft_res.subject,
+            target_language=draft_res.target_language,
+            body_formal=draft_res.body_formal,
+            summary_es=draft_res.summary_es,
+        )
+        await self._send_draft_preview(message, draft_id, to_email, draft_res.subject, draft_res.body_formal, draft_res.summary_es)
+
+    async def _start_ad_hoc_draft(
+        self, message: Any, recipient_query: str, instruction: str, voice_bytes: bytes | None
+    ) -> None:
+        to_email = await self.db.find_known_sender_email(recipient_query) if recipient_query else None
+        if not to_email and self.gmail and recipient_query:
+            try:
+                to_email = await self.gmail.search_sender_by_query(recipient_query)
+            except Exception:  # noqa: BLE001
+                to_email = None
+        recipient_lang = "ca" if any(w in recipient_query.lower() for w in ("ajuntament", "generalitat", "escola", "gencat")) else "es"
+        try:
+            draft_res = await self.ai.compose_formal_reply(instruction, f"Destinatario: {recipient_query}", recipient_lang, voice_bytes)
+        except AIAnalysisError:
+            await message.reply_text("No pude redactar el borrador ahora mismo. Inténtalo de nuevo en un momento.")
+            return
+        draft_id = await self.db.create_draft_reply(
+            gmail_thread_id=None,
+            gmail_message_id=None,
+            to_email=to_email,
+            subject=draft_res.subject,
+            target_language=draft_res.target_language,
+            body_formal=draft_res.body_formal,
+            summary_es=draft_res.summary_es,
+        )
+        await self._send_draft_preview(message, draft_id, to_email, draft_res.subject, draft_res.body_formal, draft_res.summary_es)
+
+    async def _revise_and_show_draft(
+        self, message: Any, draft_id: int, change_request: str, voice_bytes: bytes | None
+    ) -> None:
+        existing = await self.db.get_draft_reply(draft_id)
+        if not existing:
+            await message.reply_text("No encontré ese borrador.")
+            return
+        try:
+            draft_res = await self.ai.compose_formal_reply(
+                change_request,
+                f"Borrador anterior:\nAsunto: {existing['subject']}\n{existing['body_formal']}",
+                existing["target_language"],
+                voice_bytes,
+            )
+        except AIAnalysisError:
+            await message.reply_text("No pude actualizar el borrador ahora mismo. Inténtalo otra vez.")
+            return
+        await self.db.update_draft_body(draft_id, draft_res.body_formal, draft_res.summary_es)
+        await self._send_draft_preview(
+            message, draft_id, existing.get("to_email"), existing["subject"], draft_res.body_formal, draft_res.summary_es
+        )
+
+    async def _send_draft_preview(
+        self,
+        message: Any,
+        draft_id: int,
+        to_email: str | None,
+        subject: str,
+        body_formal: str,
+        summary_es: str,
+    ) -> None:
+        if to_email:
+            header = f"✉️ Borrador listo para: {to_email}\nAsunto: {subject}"
+        else:
+            header = (
+                "📝 No hay un correo electrónico al que responder directamente, "
+                "pero aquí tienes el texto listo para copiar y pegar (web o WhatsApp):"
+            )
+        text = f"{header}\n\n💬 En resumen dice: {summary_es}\n\n---\n{body_formal}\n---"
+        await message.reply_text(text, reply_markup=build_draft_keyboard(draft_id, has_email=bool(to_email)))
+
+    # --- Inline Button Callbacks ---
+
+    async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        query = update.callback_query
+        if uid is None or query is None or not query.data:
+            return
+
+        parts = query.data.split(":", 1)
+        action = parts[0]
+        target = parts[1] if len(parts) > 1 else ""
+
+        if action == "done":
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task or task["status"] in ("done", "handled_by_karim"):
+                msg = (
+                    "Karim ya se encarga de esto 👍"
+                    if task and task["status"] == "handled_by_karim"
+                    else "Esta tarea ya estaba marcada como hecha 👍"
+                )
+                await query.answer(msg, show_alert=False)
+                return
+            await self.db.update_task_status(tid, "done")
+            if self.ha and task.get("ha_todo_uid"):
+                await self.ha.complete_todo(str(task["ha_todo_uid"]))
+            await query.answer("¡Genial! Marcado como hecho ✅")
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+
+        if action == "snooze":
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task or task["status"] in ("done", "handled_by_karim"):
+                await query.answer("Esta tarea ya estaba cerrada 👍")
+                return
+            until = (datetime.now(ZoneInfo(self.settings.timezone)) + timedelta(days=3)).replace(hour=10, minute=0)
+            await self.db.update_task_status(tid, "snoozed", snooze_until=until.isoformat())
+            await query.answer("Perfecto, te lo recuerdo en 3 días ⏰")
+            return
+
+        if action == "explain":
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task:
+                await query.answer("No encontré el detalle de esta tarea.")
+                return
+            doc = await self.db.get_document(int(task["document_id"])) if task.get("document_id") else None
+            await query.answer("Te preparo una explicación sencilla...")
+            try:
+                explanation = await self.ai.explain_more(
+                    f"{task['title_es']}: {task['description_es']}",
+                    doc["searchable_text"] if doc else task["description_es"],
+                )
+            except AIAnalysisError:
+                explanation = (
+                    "No pude generar una explicación más detallada ahora mismo. "
+                    "Si quieres, pulsa «📩 Pasar a Karim» para que lo revise contigo."
+                )
+            await context.bot.send_message(chat_id=uid, text=f"💡 Explicación paso a paso:\n\n{explanation}")
+            return
+
+        if action == "reply":
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task or task["status"] in ("done", "handled_by_karim"):
+                await query.answer("Esta tarea ya está cerrada 👍")
+                return
+            self._pending_reply_task[uid] = tid
+            await query.answer("Listo para redactar ✍️")
+            await context.bot.send_message(
+                chat_id=uid,
+                text="🎤 Envíame una nota de voz (o escribe) diciendo con tus palabras qué quieres responder, y yo lo redacto formalmente.",
+            )
+            return
+
+        if action == "karim":
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task or task["status"] in ("done", "handled_by_karim"):
+                await query.answer("Esta tarea ya estaba cerrada 👍")
+                return
+            await query.answer("Enviado a Karim 📩")
+            await self.send_karim_alert(task=task, reason="veruska_handoff", bot_override=context.bot)
+            await context.bot.send_message(chat_id=uid, text="📩 Se lo he pasado a Karim con el documento.")
+            return
+
+        if action in ("send", "draft", "edit", "cancel"):
+            did = int(target)
+            draft = await self.db.get_draft_reply(did)
+            if not draft or draft["status"] != "pending_confirm":
+                await query.answer("Este borrador ya fue procesado.")
+                return
+            if action == "cancel":
+                await self.db.update_draft_status(did, "cancelled")
+                await query.answer("Cancelado ❌")
+                await query.edit_message_text("❌ Borrador cancelado.")
+                return
+            if action == "edit":
+                self._pending_edit_draft[uid] = did
+                await query.answer("Dime qué cambiar ✏️")
+                await context.bot.send_message(chat_id=uid, text="🎤 Dime por voz o texto qué quieres cambiar en el borrador.")
+                return
+            if self.gmail is None or not draft.get("to_email"):
+                await query.answer("No hay correo electrónico configurado.")
+                return
+            if action == "send":
+                await self.gmail.send_email(
+                    to_email=str(draft["to_email"]),
+                    subject=str(draft["subject"]),
+                    body=str(draft["body_formal"]),
+                    thread_id=draft.get("gmail_thread_id"),
+                    reply_to_message_id=draft.get("gmail_message_id"),
+                )
+                await self.db.update_draft_status(did, "sent")
+                await query.answer("¡Email enviado! 📤")
+                await query.edit_message_text(f"✅ Email enviado a {draft['to_email']}.")
+                return
+            if action == "draft":
+                await self.gmail.create_draft(
+                    to_email=str(draft["to_email"]),
+                    subject=str(draft["subject"]),
+                    body=str(draft["body_formal"]),
+                    thread_id=draft.get("gmail_thread_id"),
+                )
+                await self.db.update_draft_status(did, "saved_draft")
+                await query.answer("Guardado en borradores de Gmail 📝")
+                await query.edit_message_text(f"📝 Borrador guardado en Gmail para {draft['to_email']}.")
+                return
+
+        if action == "scam_ign":
+            await query.answer("Perfecto, ignorado ✅")
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+
+        if action == "scam_karim":
+            await query.answer("Aviso enviado a Karim 📩")
+            await context.bot.send_message(
+                chat_id=self.settings.karim_telegram_id,
+                text="🚨 Veruska souhaite que vous vérifiiez un email suspect détecté comme phishing dans sa boîte Gmail.",
+            )
+            return
+
+        # --- Karim safety-net callbacks ---
+        if action == "k_take" and uid == self.settings.karim_telegram_id:
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task or task["status"] in ("done", "handled_by_karim"):
+                await query.answer("Cette tâche est déjà clôturée 👍")
+                return
+            await self.db.update_task_status(tid, "handled_by_karim")
+            if self.ha and task.get("ha_todo_uid"):
+                await self.ha.complete_todo(str(task["ha_todo_uid"]))
+            await query.answer("Noté, vous prenez la main ✅")
+            await query.edit_message_reply_markup(reply_markup=None)
+            await context.bot.send_message(
+                chat_id=self.settings.veruska_telegram_id,
+                text=f"👍 Tranquila: Karim ya se encarga de «{task['title_es']}».",
+            )
+            return
+
+        if action == "k_remind" and uid == self.settings.karim_telegram_id:
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task or task["status"] in ("done", "handled_by_karim"):
+                await query.answer("Cette tâche est déjà clôturée 👍")
+                return
+            tomorrow = (datetime.now(ZoneInfo(self.settings.timezone)) + timedelta(days=1)).replace(hour=10, minute=0)
+            await self.db.update_task_status(tid, "snoozed", snooze_until=tomorrow.isoformat())
+            await query.answer("Rappel doux programmé pour Veruska demain à 10h ⏰")
+            return
+
+        if action == "k_doc" and uid == self.settings.karim_telegram_id:
+            doc_id = int(target)
+            await query.answer("Envoi du document...")
+            ok = await self._send_document_attachment(context.bot, uid, doc_id)
+            if not ok:
+                await context.bot.send_message(chat_id=uid, text="Impossible de récupérer la pièce jointe depuis Drive.")
+            return

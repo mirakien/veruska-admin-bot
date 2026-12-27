@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+from datetime import date
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+DRIVE_CATEGORIES: tuple[str, ...] = (
+    "01_Salud_y_Seguros",
+    "02_Hacienda_e_Impuestos",
+    "03_Ayuntamiento_y_Generalitat",
+    "04_Banco_y_Finanzas",
+    "05_Vivienda_y_Suministros",
+    "06_Facturas_y_Pagos",
+    "07_Colegio_y_Familia",
+    "08_Trabajo_y_Contratos",
+    "09_Suscripciones_y_Compras",
+    "10_Otros_Documentos",
+)
+
+EmailClassification = Literal[
+    "ignore",
+    "phishing_warning",
+    "info_archive_only",
+    "action_needed",
+    "appointment",
+]
+
+Urgency = Literal["low", "medium", "high", "critical"]
+
+
+class CalendarEventData(BaseModel):
+    title: str
+    start_iso: str
+    end_iso: str | None = None
+    location: str | None = None
+
+
+class TriageResult(BaseModel):
+    classification: EmailClassification
+    detected_language: str = "es"
+    sender_org: str = "Desconocido"
+    category: str = "10_Otros_Documentos"
+    urgency: Urgency = "low"
+    title_es: str
+    summary_es: str
+    action_es: str | None = None
+    amount: float | None = None
+    currency: str | None = None
+    due_date: str | None = None
+    iban_or_payment_ref: str | None = None
+    contact_email: str | None = None
+    is_subscription_renewal: bool = False
+    calendar_event: CalendarEventData | None = None
+    phishing_reasons: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def _validate_iso_due_date(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return date.fromisoformat(text[:10]).isoformat()
+            except ValueError:
+                return None
+        return None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _validate_category(cls, value: object) -> str:
+        if isinstance(value, str) and value in DRIVE_CATEGORIES:
+            return value
+        return "10_Otros_Documentos"
+
+
+class ReplyDraftResult(BaseModel):
+    target_language: str = "es"
+    subject: str
+    body_formal: str
+    summary_es: str
+
+
+class ChatIntentResult(BaseModel):
+    intent: Literal[
+        "list_pending",
+        "search_document",
+        "ask_question",
+        "draft_reply",
+        "general_chat",
+    ]
+    search_query: str | None = None
+    recipient_query: str | None = None
+    draft_instruction: str | None = None
+    reply_es: str
+
+
+class Attachment(BaseModel):
+    filename: str
+    mime_type: str
+    data: bytes
+
+
+class EmailMessage(BaseModel):
+    message_id: str
+    thread_id: str
+    rfc_message_id: str | None = None
+    source_box: Literal["inbox", "trash"]
+    sender: str
+    sender_email: str = ""
+    subject: str = ""
+    body_text: str = ""
+    received_at: str | None = None
+    label_ids: list[str] = Field(default_factory=list)
+    is_replyable: bool = True
+    attachments: list[Attachment] = Field(default_factory=list)

@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import logging
+import mimetypes
+from collections.abc import Awaitable, Callable
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from veruska_bot.ai_engine import AIAnalysisError, AIEngine
+from veruska_bot.calendar_sync import CalendarSync
+from veruska_bot.db import Database
+from veruska_bot.drive_archiver import (
+    DriveArchiver,
+    build_archive_filename,
+    render_summary_pdf,
+)
+from veruska_bot.gmail_service import GmailService
+from veruska_bot.ha_bridge import HomeAssistantBridge
+from veruska_bot.models import EmailMessage, TriageResult
+from veruska_bot.scheduler import compute_daytime_grace_until, is_within_quiet_daytime
+
+logger = logging.getLogger(__name__)
+
+
+class AdminOrchestrator:
+    """Coordinates end-to-end email (INBOX + TRASH) and paper-mail processing."""
+
+    def __init__(
+        self,
+        db: Database,
+        gmail: GmailService,
+        drive: DriveArchiver,
+        ai: AIEngine,
+        calendar: CalendarSync | None,
+        ha: HomeAssistantBridge | None,
+        notify_veruska: Callable[..., Awaitable[Any]],
+        lookback_days: int = 7,
+        timezone: str = "Europe/Madrid",
+    ) -> None:
+        self.db = db
+        self.gmail = gmail
+        self.drive = drive
+        self.ai = ai
+        self.calendar = calendar
+        self.ha = ha
+        self.notify_veruska = notify_veruska
+        self.lookback_days = lookback_days
+        self.timezone = timezone
+
+    def _compute_grace_if_short_notice(
+        self, triage: TriageResult, now: datetime
+    ) -> str | None:
+        if triage.urgency not in ("high", "critical") or not triage.due_date:
+            return None
+        tz = ZoneInfo(self.timezone)
+        local_now = now.astimezone(tz)
+        try:
+            due_d = date.fromisoformat(triage.due_date[:10])
+        except ValueError:
+            return None
+        deadline_dt = datetime.combine(due_d, time(20, 30), tzinfo=tz)
+        if (deadline_dt - local_now) <= timedelta(hours=48):
+            return compute_daytime_grace_until(local_now, grace_hours=6, timezone=self.timezone).isoformat()
+        return None
+
+    async def _archive_email_to_drive(
+        self, msg: EmailMessage, triage: TriageResult, doc_date: str
+    ) -> tuple[str | None, str | None]:
+        year = doc_date[:4]
+        primary_file_id: str | None = None
+        primary_link: str | None = None
+
+        for idx, att in enumerate(msg.attachments):
+            ext = Path(att.filename).suffix or (mimetypes.guess_extension(att.mime_type) or ".bin")
+            suffix = f"_{idx + 1}" if idx > 0 else ""
+            fname = build_archive_filename(doc_date, triage.sender_org, f"{triage.title_es}{suffix}", ext)
+            fid, link = await self.drive.upload_bytes(
+                triage.category, year, fname, att.data, att.mime_type
+            )
+            if primary_file_id is None:
+                primary_file_id, primary_link = fid, link
+
+        # Always store a readable summary PDF so emails without attachments (or with Catalan body) remain searchable/retrievable
+        pdf_bytes = render_summary_pdf(
+            title=triage.title_es,
+            sender_org=triage.sender_org,
+            doc_date=doc_date,
+            summary_es=triage.summary_es,
+            original_text=f"De: {msg.sender}\nAsunto: {msg.subject}\n\n{msg.body_text}",
+        )
+        pdf_name = build_archive_filename(doc_date, triage.sender_org, f"{triage.title_es}_resumen", ".pdf")
+        sum_fid, sum_link = await self.drive.upload_bytes(
+            triage.category, year, pdf_name, pdf_bytes, "application/pdf"
+        )
+        if primary_file_id is None:
+            primary_file_id, primary_link = sum_fid, sum_link
+        return primary_file_id, primary_link
+
+    async def poll_gmail_once(self, now: datetime) -> dict[str, Any]:
+        tz = ZoneInfo(self.timezone)
+        local_now = now.astimezone(tz)
+        doc_date = local_now.date().isoformat()
+
+        stats: dict[str, Any] = {
+            "processed": 0,
+            "ignored": 0,
+            "errors": 0,
+            "rescued": 0,
+            "last_error": None,
+        }
+        known_ids = await self.db.list_known_email_ids(max_failures=3)
+        inbox_msgs = await self.gmail.fetch_recent_messages(
+            "inbox", self.lookback_days, skip_ids=known_ids
+        )
+        trash_msgs = await self.gmail.fetch_recent_messages(
+            "trash", lookback_days=2, skip_ids=known_ids
+        )
+
+        for msg in [*inbox_msgs, *trash_msgs]:
+            if await self.db.is_email_processed(msg.message_id):
+                continue
+            if await self.db.get_email_fail_count(msg.message_id) >= 3:
+                continue
+
+            try:
+                triage = await self.ai.analyze_email(msg)
+            except AIAnalysisError as exc:
+                logger.warning("Skipping email %s due to AIAnalysisError: %s", msg.message_id, exc)
+                await self.db.record_email_failure(msg.message_id, str(exc))
+                stats["errors"] += 1
+                stats["last_error"] = str(exc)
+                continue
+
+            is_trash = msg.source_box == "trash"
+
+            # 1. Ignore noise completely
+            if triage.classification == "ignore":
+                await self.db.record_processed_email(
+                    msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
+                    triage.classification, triage.urgency, triage.summary_es, None,
+                )
+                if not is_trash:
+                    await self.gmail.apply_label(msg.message_id, "AdminBot/Ignorado")
+                stats["ignored"] += 1
+                continue
+
+            # 2. Phishing warning: leave untouched if already in Trash; alert immediately if in Inbox
+            if triage.classification == "phishing_warning":
+                await self.db.record_processed_email(
+                    msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
+                    triage.classification, triage.urgency, triage.summary_es, None,
+                )
+                if not is_trash:
+                    await self.notify_veruska(
+                        triage=triage,
+                        task_id=None,
+                        document_id=None,
+                        rescued_from_trash=False,
+                        can_reply=False,
+                        is_phishing=True,
+                    )
+                stats["processed"] += 1
+                continue
+
+            # 3. Archive important email (info_archive_only, action_needed, appointment) to Drive
+            drive_fid, drive_link = await self._archive_email_to_drive(msg, triage, doc_date)
+            contact_email = triage.contact_email or (msg.sender_email if msg.is_replyable else None)
+            searchable = " ".join(
+                filter(
+                    None,
+                    [
+                        triage.title_es,
+                        triage.sender_org,
+                        triage.summary_es,
+                        " ".join(triage.keywords),
+                        msg.subject,
+                        msg.body_text[:1500],
+                    ],
+                )
+            )
+            doc_id = await self.db.create_document(
+                source="email",
+                category=triage.category,
+                title=triage.title_es,
+                sender_org=triage.sender_org,
+                doc_date=doc_date,
+                amount=triage.amount,
+                currency=triage.currency,
+                due_date=triage.due_date,
+                iban_or_ref=triage.iban_or_payment_ref,
+                drive_file_id=drive_fid,
+                drive_link=drive_link,
+                summary_es=triage.summary_es,
+                searchable_text=searchable,
+                gmail_thread_id=msg.thread_id,
+                gmail_message_id=msg.message_id,
+                rfc_message_id=msg.rfc_message_id,
+                detected_language=triage.detected_language,
+                contact_email=contact_email,
+            )
+            await self.db.record_processed_email(
+                msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
+                triage.classification, triage.urgency, triage.summary_es, doc_id,
+            )
+
+            if is_trash:
+                await self.gmail.recover_from_trash_to_archive(msg.message_id)
+                stats["rescued"] += 1
+            else:
+                lbl = "AdminBot/Urgente" if triage.urgency in ("high", "critical") else "AdminBot/Archivado"
+                await self.gmail.apply_label(msg.message_id, lbl)
+
+            # info_archive_only: silent until Sunday digest (unless subscription renewal warning)
+            if triage.classification == "info_archive_only" and not triage.is_subscription_renewal:
+                stats["processed"] += 1
+                continue
+
+            # Calendar sync if appointment/event present
+            cal_event_id: str | None = None
+            if self.calendar is not None and triage.calendar_event is not None:
+                try:
+                    cal_event_id = await self.calendar.create_event_if_new(
+                        f"email:{msg.message_id}", triage.calendar_event
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Calendar sync failed for %s: %s", msg.message_id, exc)
+
+            # Create tracked task
+            grace_until = self._compute_grace_if_short_notice(triage, local_now)
+            ha_uid: str | None = None
+            if (
+                self.ha is not None
+                and triage.classification == "action_needed"
+                and triage.urgency in ("high", "critical")
+            ):
+                ha_uid = await self.ha.add_urgent_todo(triage.title_es, due_date=triage.due_date)
+
+            should_notify_now = (
+                triage.urgency in ("high", "critical")
+                or is_trash
+                or is_within_quiet_daytime(local_now, self.timezone)
+            )
+            task_id = await self.db.create_task(
+                document_id=doc_id,
+                title_es=triage.title_es,
+                description_es=triage.action_es or triage.summary_es,
+                category=triage.category,
+                urgency=triage.urgency,
+                amount=triage.amount,
+                currency=triage.currency,
+                due_date=triage.due_date,
+                grace_until=grace_until,
+                ha_todo_uid=ha_uid,
+                calendar_event_id=cal_event_id,
+                created_at=local_now.isoformat(),
+                needs_initial_alert=not should_notify_now,
+            )
+
+            if should_notify_now:
+                await self.notify_veruska(
+                    triage=triage,
+                    task_id=task_id,
+                    document_id=doc_id,
+                    rescued_from_trash=is_trash,
+                    can_reply=bool(contact_email),
+                    is_phishing=False,
+                    calendar_added=bool(cal_event_id),
+                )
+            stats["processed"] += 1
+
+        return stats
+
+    async def process_paper_document(
+        self,
+        file_bytes: bytes,
+        mime_type: str,
+        filename: str,
+        caption: str,
+        now: datetime,
+    ) -> dict[str, Any]:
+        tz = ZoneInfo(self.timezone)
+        local_now = now.astimezone(tz)
+        doc_date = local_now.date().isoformat()
+        year = doc_date[:4]
+
+        triage = await self.ai.analyze_paper_document(file_bytes, mime_type, caption=caption)
+        ext = Path(filename).suffix or (mimetypes.guess_extension(mime_type) or ".jpg")
+        archive_name = build_archive_filename(doc_date, triage.sender_org, triage.title_es, ext)
+        drive_fid, drive_link = await self.drive.upload_bytes(
+            triage.category, year, archive_name, file_bytes, mime_type
+        )
+
+        searchable = " ".join(
+            filter(None, [triage.title_es, triage.sender_org, triage.summary_es, " ".join(triage.keywords), caption])
+        )
+        doc_id = await self.db.create_document(
+            source="photo" if mime_type.startswith("image/") else "pdf",
+            category=triage.category,
+            title=triage.title_es,
+            sender_org=triage.sender_org,
+            doc_date=doc_date,
+            amount=triage.amount,
+            currency=triage.currency,
+            due_date=triage.due_date,
+            iban_or_ref=triage.iban_or_payment_ref,
+            drive_file_id=drive_fid,
+            drive_link=drive_link,
+            summary_es=triage.summary_es,
+            searchable_text=searchable,
+            detected_language=triage.detected_language,
+            contact_email=triage.contact_email,
+        )
+
+        cal_event_id: str | None = None
+        if self.calendar is not None and triage.calendar_event is not None:
+            try:
+                cal_event_id = await self.calendar.create_event_if_new(
+                    f"paper:{doc_id}", triage.calendar_event
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Calendar sync failed for paper doc %s: %s", doc_id, exc)
+
+        task_id: int | None = None
+        if triage.classification in ("action_needed", "appointment") or triage.due_date:
+            grace_until = self._compute_grace_if_short_notice(triage, local_now)
+            ha_uid: str | None = None
+            if (
+                self.ha is not None
+                and triage.classification == "action_needed"
+                and triage.urgency in ("high", "critical")
+            ):
+                ha_uid = await self.ha.add_urgent_todo(triage.title_es, due_date=triage.due_date)
+            task_id = await self.db.create_task(
+                document_id=doc_id,
+                title_es=triage.title_es,
+                description_es=triage.action_es or triage.summary_es,
+                category=triage.category,
+                urgency=triage.urgency,
+                amount=triage.amount,
+                currency=triage.currency,
+                due_date=triage.due_date,
+                grace_until=grace_until,
+                ha_todo_uid=ha_uid,
+                calendar_event_id=cal_event_id,
+                created_at=local_now.isoformat(),
+            )
+
+        return {
+            "triage": triage,
+            "document_id": doc_id,
+            "task_id": task_id,
+            "calendar_added": bool(cal_event_id),
+            "can_reply": bool(triage.contact_email),
+        }
