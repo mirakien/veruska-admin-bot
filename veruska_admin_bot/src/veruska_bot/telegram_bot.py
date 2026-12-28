@@ -129,6 +129,7 @@ def format_veruska_card(
     rescued_from_trash: bool = False,
     calendar_added: bool = False,
     is_phishing: bool = False,
+    price_hike_pct: int | None = None,
 ) -> str:
     esc = html.escape
     if is_phishing:
@@ -165,6 +166,8 @@ def format_veruska_card(
     details: list[str] = []
     if triage.amount is not None:
         details.append(f"💰 <b>{triage.amount:.2f} {esc(triage.currency or 'EUR')}</b>")
+    if price_hike_pct is not None:
+        details.append(f"📈 <b>¡Ojo! Subió un +{price_hike_pct}% respecto a tu recibo anterior</b>")
     if triage.due_date:
         details.append(f"⏳ Antes del <b>{esc(triage.due_date)}</b>")
     if triage.expiry_date:
@@ -274,6 +277,7 @@ class TelegramAssistant:
         app.add_handler(CommandHandler("resumen", self.cmd_resumen))
         app.add_handler(CommandHandler(["status", "estado", "statut"], self.cmd_status))
         app.add_handler(CommandHandler(["perfil", "datos"], self.cmd_perfil))
+        app.add_handler(CommandHandler(["gastos", "depenses"], self.cmd_gastos))
         app.add_handler(CommandHandler("scan", self.cmd_scan))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
@@ -291,6 +295,7 @@ class TelegramAssistant:
         can_reply: bool = False,
         is_phishing: bool = False,
         calendar_added: bool = False,
+        price_hike_pct: int | None = None,
     ) -> None:
         if not self._bot_ref:
             return
@@ -299,6 +304,7 @@ class TelegramAssistant:
             rescued_from_trash=rescued_from_trash,
             calendar_added=calendar_added,
             is_phishing=is_phishing,
+            price_hike_pct=price_hike_pct,
         )
         if is_phishing:
             kb = build_phishing_keyboard("0")
@@ -635,6 +641,37 @@ class TelegramAssistant:
             if key in prof:
                 lines.append(f"• <b>{html.escape(label)}</b>: <code>{html.escape(prof[key])}</code>")
         lines.append("\n✏️ Cambiar: <code>/perfil campo valor</code>\n🗑️ Borrar: <code>/perfil borrar campo</code>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+    async def cmd_gastos(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date()
+        cur_ym = today.strftime("%Y-%m")
+        prev_first = today.replace(day=1) - timedelta(days=1)
+        prev_ym = prev_first.strftime("%Y-%m")
+
+        cur = await self.db.get_monthly_spending(cur_ym)
+        prev = await self.db.get_monthly_spending(prev_ym)
+        lines = [
+            f"💸 <b>Resumen de gastos ({cur_ym})</b>\n",
+            f"💰 <b>Total este mes:</b> {cur['total_eur']:.2f} EUR",
+            f"📅 Mes anterior ({prev_ym}): {prev['total_eur']:.2f} EUR",
+        ]
+        if cur["by_category"]:
+            lines.append("\n📂 <b>Por categoría:</b>")
+            for cat, amt in cur["by_category"][:6]:
+                pretty_cat = cat.split("_", 1)[1].replace("_", " ") if "_" in cat else cat
+                lines.append(f"• {html.escape(pretty_cat)}: <b>{amt:.2f} EUR</b>")
+        if cur["items"]:
+            lines.append("\n🧾 <b>Principales recibos:</b>")
+            for item in cur["items"][:5]:
+                lines.append(
+                    f"• {html.escape(str(item['sender_org']))} — {float(item['amount']):.2f} EUR"
+                )
+        else:
+            lines.append("\n✨ Aún no hay facturas registradas este mes.")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

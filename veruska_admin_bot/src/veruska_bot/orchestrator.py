@@ -26,6 +26,19 @@ from veruska_bot.scheduler import compute_daytime_grace_until, is_within_quiet_d
 logger = logging.getLogger(__name__)
 
 
+def compute_price_hike_pct(prev_amount: float | None, new_amount: float | None) -> int | None:
+    """Return integer percentage hike when a bill rises by >=20% AND at least 5 EUR/units."""
+    if prev_amount is None or new_amount is None:
+        return None
+    if prev_amount <= 0 or new_amount <= prev_amount:
+        return None
+    delta = new_amount - prev_amount
+    pct = (delta / prev_amount) * 100.0
+    if delta < 5.0 or pct < 20.0:
+        return None
+    return round(pct)
+
+
 class AdminOrchestrator:
     """Coordinates end-to-end email (INBOX + TRASH) and paper-mail processing."""
 
@@ -106,7 +119,11 @@ class AdminOrchestrator:
         try:
             active_tasks = await self.db.list_active_tasks()
             if self.ha is not None:
-                await self.ha.publish_dashboard_sensors(active_tasks)
+                ym = datetime.now(ZoneInfo(self.timezone)).strftime("%Y-%m")
+                monthly = await self.db.get_monthly_spending(ym)
+                await self.ha.publish_dashboard_sensors(
+                    active_tasks, monthly_spend_eur=monthly["total_eur"]
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed refreshing HA dashboard sensors: %s", exc)
 
@@ -157,6 +174,40 @@ class AdminOrchestrator:
             due_date=prep_date.isoformat(),
             created_at=local_now.isoformat(),
             task_kind="prep_reminder",
+        )
+
+    async def _maybe_create_free_trial_cancel_task(
+        self,
+        doc_id: int,
+        triage: TriageResult,
+        local_now: datetime,
+    ) -> None:
+        if not triage.is_free_trial or not triage.due_date:
+            return
+        try:
+            charge_date = date.fromisoformat(triage.due_date[:10])
+        except ValueError:
+            return
+        cancel_by = max(charge_date - timedelta(days=3), local_now.date())
+        amt_txt = (
+            f" ({triage.amount:.2f} {triage.currency or 'EUR'})"
+            if triage.amount is not None
+            else ""
+        )
+        await self.db.create_task(
+            document_id=doc_id,
+            title_es=f"Cancelar prueba gratuita si no la usas: {triage.sender_org}",
+            description_es=(
+                f"Tu prueba gratuita de {triage.sender_org} termina el {charge_date.isoformat()}{amt_txt}. "
+                "Cancela antes si no quieres que te cobren."
+            ),
+            category=triage.category,
+            urgency="high",
+            amount=triage.amount,
+            currency=triage.currency,
+            due_date=cancel_by.isoformat(),
+            created_at=local_now.isoformat(),
+            task_kind="trial_cancel",
         )
 
     async def poll_gmail_once(
@@ -309,8 +360,12 @@ class AdminOrchestrator:
                 lbl = "AdminBot/Urgente" if triage.urgency in ("high", "critical") else "AdminBot/Archivado"
                 await self.gmail.apply_label(msg.message_id, lbl)
 
-            # info_archive_only: silent until Sunday digest (unless subscription renewal warning)
-            if triage.classification == "info_archive_only" and not triage.is_subscription_renewal:
+            # info_archive_only: silent until Sunday digest (unless subscription renewal or free trial warning)
+            if (
+                triage.classification == "info_archive_only"
+                and not triage.is_subscription_renewal
+                and not triage.is_free_trial
+            ):
                 stats["processed"] += 1
                 continue
 
@@ -362,6 +417,16 @@ class AdminOrchestrator:
                 await self.db.mark_task_escalated(task_id, local_now.isoformat())
             stats["tasks_created"] += 1
             await self._maybe_create_appointment_prep_task(doc_id, triage, local_now)
+            await self._maybe_create_free_trial_cancel_task(doc_id, triage, local_now)
+
+            prev_amount = (
+                await self.db.get_previous_org_amount(
+                    triage.sender_org, triage.currency or "EUR", exclude_doc_id=doc_id
+                )
+                if triage.amount is not None
+                else None
+            )
+            price_hike_pct = compute_price_hike_pct(prev_amount, triage.amount)
 
             if should_notify_now:
                 await self.notify_veruska(
@@ -372,6 +437,7 @@ class AdminOrchestrator:
                     can_reply=bool(contact_email),
                     is_phishing=False,
                     calendar_added=bool(cal_event_id),
+                    price_hike_pct=price_hike_pct,
                 )
             stats["processed"] += 1
 

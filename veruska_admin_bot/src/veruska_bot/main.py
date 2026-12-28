@@ -224,7 +224,11 @@ async def run_bot() -> None:
                 await scheduler.run_sent_email_followups(now)
                 await scheduler.run_weekly_digest_if_due(now)
                 if ha is not None:
-                    await ha.publish_dashboard_sensors(await db.list_active_tasks())
+                    monthly = await db.get_monthly_spending(now.strftime("%Y-%m"))
+                    await ha.publish_dashboard_sensors(
+                        await db.list_active_tasks(),
+                        monthly_spend_eur=monthly["total_eur"],
+                    )
                 if tick_stats.get("ha_synced", 0) > 0 and orchestrator is not None:
                     await orchestrator.refresh_dashboards()
             except Exception:

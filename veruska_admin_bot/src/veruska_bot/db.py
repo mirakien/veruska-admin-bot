@@ -853,3 +853,55 @@ class Database:
             "SELECT field_key, field_value FROM user_profile ORDER BY field_key ASC"
         ) as cur:
             return {str(r["field_key"]): str(r["field_value"]) for r in await cur.fetchall()}
+
+    async def get_previous_org_amount(
+        self, sender_org: str, currency: str, exclude_doc_id: int
+    ) -> float | None:
+        org = (sender_org or "").strip().lower()
+        cur_code = (currency or "EUR").strip().upper()
+        if not org or org == "desconocido":
+            return None
+        async with self.conn.execute(
+            """
+            SELECT amount FROM documents
+            WHERE LOWER(sender_org) = ?
+              AND UPPER(COALESCE(currency, 'EUR')) = ?
+              AND id != ?
+              AND amount IS NOT NULL
+              AND amount > 0
+            ORDER BY COALESCE(doc_date, substr(created_at, 1, 10)) DESC, id DESC
+            LIMIT 1
+            """,
+            (org, cur_code, exclude_doc_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return float(row["amount"]) if row else None
+
+    async def get_monthly_spending(self, year_month: str) -> dict[str, Any]:
+        prefix = f"{year_month[:7]}%"
+        async with self.conn.execute(
+            """
+            SELECT id, title, sender_org, category, amount,
+                   COALESCE(doc_date, substr(created_at, 1, 10)) AS eff_date
+            FROM documents
+            WHERE COALESCE(doc_date, substr(created_at, 1, 10)) LIKE ?
+              AND UPPER(COALESCE(currency, 'EUR')) = 'EUR'
+              AND amount IS NOT NULL
+              AND amount > 0
+            ORDER BY amount DESC, id DESC
+            """,
+            (prefix,),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        total = round(sum(float(r["amount"]) for r in rows), 2)
+        cat_totals: dict[str, float] = {}
+        for r in rows:
+            cat = str(r["category"])
+            cat_totals[cat] = round(cat_totals.get(cat, 0.0) + float(r["amount"]), 2)
+        by_category = sorted(cat_totals.items(), key=lambda kv: kv[1], reverse=True)
+        return {
+            "year_month": year_month[:7],
+            "total_eur": total,
+            "by_category": by_category,
+            "items": rows,
+        }

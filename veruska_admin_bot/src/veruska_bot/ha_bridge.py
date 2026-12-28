@@ -146,7 +146,11 @@ class HomeAssistantBridge:
             logger.warning("HA send_alexa_alert failed: %s", exc)
             return False
 
-    async def publish_dashboard_sensors(self, active_tasks: list[dict[str, Any]]) -> bool:
+    async def publish_dashboard_sensors(
+        self,
+        active_tasks: list[dict[str, Any]],
+        monthly_spend_eur: float | None = None,
+    ) -> bool:
         """Push live finance/admin sensors directly to Home Assistant for dashboard cards."""
         bills = [t for t in active_tasks if t.get("amount") is not None]
         total_eur = round(
@@ -209,6 +213,21 @@ class HomeAssistantBridge:
                 },
             ),
         ]
+        if monthly_spend_eur is not None:
+            sensors.append(
+                (
+                    "sensor.veruska_depenses_mois_eur",
+                    {
+                        "state": str(round(float(monthly_spend_eur), 2)),
+                        "attributes": {
+                            "friendly_name": "Veruska — Dépenses du mois",
+                            "unit_of_measurement": "EUR",
+                            "device_class": "monetary",
+                            "icon": "mdi:chart-line",
+                        },
+                    },
+                )
+            )
         try:
             for entity_id, payload in sensors:
                 resp = await self._client.post(

@@ -67,6 +67,7 @@ class TriageResult(BaseModel):
     iban_or_payment_ref: str | None = None
     contact_email: str | None = None
     is_subscription_renewal: bool = False
+    is_free_trial: bool = False
     calendar_event: CalendarEventData | None = None
     phishing_reasons: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
