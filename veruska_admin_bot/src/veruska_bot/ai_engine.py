@@ -59,10 +59,42 @@ class AIEngine:
         self,
         api_key: str,
         model: str = "gemini-helium",
+        fallback_model: str | None = None,
         client: Any | None = None,
     ) -> None:
         self.model = model
+        if fallback_model is not None:
+            self.fallback_model: str | None = fallback_model
+        elif model == "gemini-3.5-flash-lite":
+            self.fallback_model = "gemini-helium"
+        else:
+            self.fallback_model = "gemini-3.5-flash-lite"
         self._client = client if client is not None else genai.Client(api_key=api_key)
+
+    @staticmethod
+    def _is_transient_capacity_error(exc: Exception) -> bool:
+        msg = str(exc).upper()
+        return any(code in msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+
+    async def _call_model(self, contents: list[Any], config: types.GenerateContentConfig) -> Any:
+        try:
+            return await self._client.aio.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            if (
+                self.fallback_model
+                and self.fallback_model != self.model
+                and self._is_transient_capacity_error(exc)
+            ):
+                return await self._client.aio.models.generate_content(
+                    model=self.fallback_model,
+                    contents=contents,
+                    config=config,
+                )
+            raise
 
     async def _generate_structured(
         self,
@@ -70,17 +102,14 @@ class AIEngine:
         schema: type[TModel],
         system_instruction: str,
     ) -> TModel:
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=schema,
+            temperature=0.2,
+        )
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    temperature=0.2,
-                ),
-            )
+            response = await self._call_model(contents, config)
             raw_text = (response.text or "").strip()
             if not raw_text:
                 raise AIAnalysisError("Respuesta vacía de Gemini.")
@@ -94,15 +123,12 @@ class AIEngine:
             raise AIAnalysisError(f"Error llamando a Gemini: {exc}") from exc
 
     async def _generate_text(self, contents: list[Any], system_instruction: str) -> str:
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.3,
+        )
         try:
-            response = await self._client.aio.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.3,
-                ),
-            )
+            response = await self._call_model(contents, config)
             return (response.text or "").strip()
         except Exception as exc:
             raise AIAnalysisError(f"Error llamando a Gemini: {exc}") from exc

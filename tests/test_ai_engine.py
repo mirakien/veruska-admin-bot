@@ -66,3 +66,25 @@ async def test_understand_chat_or_voice_and_karim_translation():
     engine_fr = AIEngine(api_key="test", client=_mock_client("Facture impayée de 120 € avant le 15 janvier."))
     fr = await engine_fr.translate_alert_for_karim("Factura luz", "Pagar luz", "Hacer transferencia", "2027-01-15", 120.0, "EUR")
     assert "120" in fr
+
+
+async def test_503_unavailable_automatically_falls_back_to_secondary_model():
+    payload = (
+        '{"classification":"info_archive_only","detected_language":"es","sender_org":"Agbar",'
+        '"category":"05_Vivienda_y_Suministros","urgency":"low","title_es":"Recibo",'
+        '"summary_es":"Pagado."}'
+    )
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
+        side_effect=[
+            RuntimeError("503 UNAVAILABLE: high demand"),
+            SimpleNamespace(text=payload),
+        ]
+    )
+    engine = AIEngine(api_key="test", model="gemini-helium", client=client)
+    msg = EmailMessage(message_id="m503", thread_id="t1", source_box="inbox", sender="a@agbar.es", subject="Recibo", body_text="Ok")
+    res = await engine.analyze_email(msg)
+    assert res.sender_org == "Agbar"
+    assert client.aio.models.generate_content.await_count == 2
+    assert client.aio.models.generate_content.call_args_list[0].kwargs["model"] == "gemini-helium"
+    assert client.aio.models.generate_content.call_args_list[1].kwargs["model"] == "gemini-3.5-flash-lite"
