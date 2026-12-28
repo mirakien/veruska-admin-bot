@@ -194,10 +194,22 @@ class AIEngine:
         voice_bytes: bytes | None = None,
     ) -> ReplyDraftResult:
         lang = "ca" if recipient_language.lower().startswith("ca") else "es"
+        closing = "Atentament,\nVeruska Borda" if lang == "ca" else "Un cordial saludo,\nVeruska Borda"
         system = (
-            "Redacta una respuesta formal, educada y clara en nombre de Veruska Borda (Barcelona). "
-            f"Idioma del correo saliente: {'catalán formal correcto' if lang == 'ca' else 'español formal correcto'}. "
-            "Devuelve target_language, subject, body_formal y summary_es (resumen muy corto en español sencillo de lo que dice el correo)."
+            "Redacta un correo electrónico profesional, educado, claro y bien estructurado en nombre de Veruska Borda (Barcelona).\n"
+            f"Idioma del correo saliente: {'catalán formal correcto' if lang == 'ca' else 'español formal correcto'}.\n"
+            "ESTRUCTURA OBLIGATORIA DE body_formal (con líneas en blanco entre cada bloque):\n"
+            "1. Saludo educado en su propia línea (ej. 'Estimado equipo de CaixaBank,' o 'Buenos días,' / 'Benvolguts,'), seguido de una línea en blanco.\n"
+            "2. 2 a 3 párrafos cortos y claros separados por una línea en blanco (exposición breve + petición concreta).\n"
+            "3. Si enumeras varios puntos o documentos, usa una lista con guiones ('- ...').\n"
+            "4. Frase de cierre cortés en su propia línea (ej. 'Quedo a la espera de su respuesta. Muchas gracias de antemano.'), seguida de una línea en blanco.\n"
+            f"5. Firma exacta en dos líneas al final:\n{closing}\n\n"
+            "REGLAS ESTRICTAS:\n"
+            "- PROHIBIDO usar Markdown (nada de **negritas**, ### títulos ni comillas invertidas).\n"
+            "- PROHIBIDO escribir 'Asunto:' o 'Subject:' dentro de body_formal.\n"
+            "- PROHIBIDO poner corchetes vacíos tipo '[INSERTAR DNI]' o inventar datos personales. "
+            "Si faltan datos de identificación, indica con naturalidad que quedas a disposición para facilitarlos.\n"
+            "- Devuelve target_language, subject (claro y profesional), body_formal y summary_es (resumen en 1 frase sencilla en español tuteando a Veruska)."
         )
         parts: list[Any] = [
             (

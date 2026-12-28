@@ -48,6 +48,94 @@ _BILLING_RENEWAL_KEYWORDS = (
 
 _NOREPLY_RE = re.compile(r"(no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply)", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LEADING_SUBJECT_RE = re.compile(r"^\s*(?:asunto|assumpte|subject)\s*:\s*[^\n]*\n+", re.IGNORECASE)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-•*]|\d+[.)])\s+(.+)$")
+_CLOSING_START_RE = re.compile(
+    r"^(?:un\s+cordial\s+saludo|un\s+saludo|saludos|atentamente|atentament|cordialment|salutacions|moltes\s+gràcies|muchas\s+gracias)",
+    re.IGNORECASE,
+)
+
+
+def format_email_parts(body: str) -> tuple[str, str]:
+    """Normalize LLM email text and return (clean_plain_text, polished_html_email)."""
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = _LEADING_SUBJECT_RE.sub("", text).strip()
+    # Strip stray Markdown formatting that looks ugly in real emails
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+    if not blocks:
+        blocks = [""]
+
+    clean_plain = "\n\n".join(blocks)
+    html_blocks: list[str] = []
+
+    for idx, block in enumerate(blocks):
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        is_last = idx == len(blocks) - 1
+        is_signature = is_last and len(lines) <= 4 and (
+            any("veruska" in ln.lower() for ln in lines)
+            or (bool(lines) and bool(_CLOSING_START_RE.match(lines[0])))
+        )
+        if is_signature:
+            rendered_lines = []
+            for ln in lines:
+                esc = html.escape(ln)
+                if "veruska" in ln.lower():
+                    rendered_lines.append(f"<strong>{esc}</strong>")
+                else:
+                    rendered_lines.append(esc)
+            html_blocks.append(
+                '<div style="margin-top:20px;padding-top:14px;border-top:1px solid #e5e7eb;color:#374151;">'
+                + "<br>".join(rendered_lines)
+                + "</div>"
+            )
+            continue
+
+        # Split normal lines and bullet lines cleanly within a block
+        para_buf: list[str] = []
+        bullet_buf: list[str] = []
+
+        for ln in lines:
+            m = _BULLET_LINE_RE.match(ln)
+            if m:
+                if para_buf:
+                    joined = "<br>".join(html.escape(p) for p in para_buf)
+                    html_blocks.append(f'<p style="margin:0 0 14px 0;">{joined}</p>')
+                    para_buf.clear()
+                bullet_buf.append(m.group(1).strip())
+            else:
+                if bullet_buf:
+                    items = "".join(
+                        f'<li style="margin:0 0 6px 0;">{html.escape(item)}</li>'
+                        for item in bullet_buf
+                    )
+                    html_blocks.append(f'<ul style="margin:0 0 14px 0;padding-left:20px;">{items}</ul>')
+                    bullet_buf.clear()
+                para_buf.append(ln)
+        if para_buf:
+            joined = "<br>".join(html.escape(p) for p in para_buf)
+            html_blocks.append(f'<p style="margin:0 0 14px 0;">{joined}</p>')
+        if bullet_buf:
+            items = "".join(
+                f'<li style="margin:0 0 6px 0;">{html.escape(item)}</li>'
+                for item in bullet_buf
+            )
+            html_blocks.append(f'<ul style="margin:0 0 14px 0;padding-left:20px;">{items}</ul>')
+
+    html_body = (
+        "<!DOCTYPE html>"
+        '<html><body style="margin:0;padding:16px;background-color:#ffffff;'
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"
+        'font-size:15px;line-height:1.6;color:#1f2937;">'
+        '<div style="max-width:620px;">'
+        + "".join(html_blocks)
+        + "</div></body></html>"
+    )
+    return clean_plain, html_body
 
 
 def should_prefilter_skip(label_ids: list[str], subject: str, snippet: str) -> bool:
@@ -275,7 +363,9 @@ class GmailService:
         if reply_to_message_id and "@" in reply_to_message_id:
             msg["In-Reply-To"] = reply_to_message_id
             msg["References"] = reply_to_message_id
-        msg.set_content(body)
+        plain_body, html_body = format_email_parts(body)
+        msg.set_content(plain_body)
+        msg.add_alternative(html_body, subtype="html")
         return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
     async def send_email(

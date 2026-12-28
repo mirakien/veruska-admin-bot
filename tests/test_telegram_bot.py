@@ -258,3 +258,32 @@ def test_telegram_application_enables_concurrent_updates():
 
     app = build_telegram_application("123456:TESTTOKEN")
     assert bool(app.concurrent_updates) is True
+
+
+async def test_draft_preview_uses_clean_html_blockquote(tmp_path: Path):
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        settings = MagicMock(
+            veruska_telegram_id=111,
+            karim_telegram_id=222,
+            timezone="Europe/Madrid",
+            is_authorized_user=lambda cid: cid in (111, 222),
+        )
+        assistant = TelegramAssistant(settings, db, MagicMock(), MagicMock(), MagicMock(), None, MagicMock())
+        msg = MagicMock(reply_text=AsyncMock())
+        await assistant._send_draft_preview(
+            msg,
+            draft_id=7,
+            to_email="info@caixabank.es",
+            subject="Consulta <cuenta>",
+            body_formal="Estimado equipo,\n\nLes escribo por mi cuenta.\n\nUn cordial saludo,\nVeruska Borda",
+            summary_es="Pides información sobre tu cuenta.",
+        )
+        assert msg.reply_text.call_args.kwargs.get("parse_mode") == "HTML"
+        preview = msg.reply_text.call_args.args[0]
+        assert "<blockquote>" in preview
+        assert "&lt;cuenta&gt;" in preview
+        assert "Veruska Borda" in preview
+    finally:
+        await db.close()

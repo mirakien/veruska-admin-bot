@@ -89,3 +89,35 @@ async def test_send_email_and_create_draft():
     draft_id = await svc.create_draft("atc@gencat.cat", "Re: IBI", "Benvolguts...", thread_id="thr-1")
     assert sent_id == "sent-1"
     assert draft_id == "draft-1"
+
+
+def test_build_raw_mime_produces_clean_multipart_html_and_plain_email():
+    import email as email_stdlib
+
+    from veruska_bot.gmail_service import format_email_parts
+
+    messy_body = (
+        "Asunto: Consulta sobre mi cuenta\n\n"
+        "Estimado equipo de **CaixaBank**,\n\n"
+        "Me pongo en contacto con ustedes para solicitar información sobre:\n"
+        "- El estado de mi tarjeta <test>\n"
+        "- Las comisiones aplicadas este mes\n\n"
+        "Muchas gracias de antemano.\n\n"
+        "Un cordial saludo,\n"
+        "Veruska Borda"
+    )
+    plain, html_body = format_email_parts(messy_body)
+    assert "Asunto:" not in plain
+    assert "**" not in plain
+    assert "<script>" not in html_body
+    assert "&lt;test&gt;" in html_body
+    assert "<ul" in html_body and "<li" in html_body
+    assert "<strong>Veruska Borda</strong>" in html_body
+    assert "border-top:" in html_body
+
+    raw_b64 = GmailService._build_raw_mime("info@caixabank.es", "Consulta cuenta", messy_body)
+    parsed = email_stdlib.message_from_bytes(base64.urlsafe_b64decode(raw_b64))
+    assert parsed.is_multipart()
+    content_types = [part.get_content_type() for part in parsed.walk() if not part.is_multipart()]
+    assert "text/plain" in content_types
+    assert "text/html" in content_types

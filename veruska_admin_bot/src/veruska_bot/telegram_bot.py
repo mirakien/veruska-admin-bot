@@ -821,15 +821,30 @@ class TelegramAssistant:
         body_formal: str,
         summary_es: str,
     ) -> None:
+        from veruska_bot.gmail_service import format_email_parts
+
+        clean_body, _ = format_email_parts(body_formal)
         if to_email:
-            header = f"✉️ Borrador listo para: {to_email}\nAsunto: {subject}"
+            header = (
+                f"✉️ <b>Borrador listo</b>\n"
+                f"📬 <b>Para:</b> <code>{html.escape(to_email)}</code>\n"
+                f"📌 <b>Asunto:</b> {html.escape(subject)}"
+            )
         else:
             header = (
-                "📝 No hay un correo electrónico al que responder directamente, "
-                "pero aquí tienes el texto listo para copiar y pegar (web o WhatsApp):"
+                "📝 <b>Texto listo para copiar y pegar</b>\n"
+                "<i>(No hay correo al que responder directamente, puedes pegarlo en la web o WhatsApp)</i>"
             )
-        text = f"{header}\n\n💬 En resumen dice: {summary_es}\n\n---\n{body_formal}\n---"
-        await message.reply_text(text, reply_markup=build_draft_keyboard(draft_id, has_email=bool(to_email)))
+        text = (
+            f"{header}\n\n"
+            f"💬 <b>Resumen:</b> {html.escape(summary_es)}\n\n"
+            f"<blockquote>{html.escape(clean_body)}</blockquote>"
+        )
+        await message.reply_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=build_draft_keyboard(draft_id, has_email=bool(to_email)),
+        )
 
     async def _dismiss_message(self, query: Any, fallback_html: str) -> None:
         """Delete a resolved card cleanly; fall back to compact strikethrough text if >48h old."""
