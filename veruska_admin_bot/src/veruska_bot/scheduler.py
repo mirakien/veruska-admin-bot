@@ -74,6 +74,31 @@ def business_days_elapsed(start_dt: datetime, end_dt: datetime) -> int:
     return count
 
 
+def build_privacy_safe_alexa_morning_message(items: list[dict[str, Any]]) -> str:
+    """Build a calm, privacy-safe Spanish Alexa cue (never reads amounts, IBANs, or IDs aloud)."""
+    if not items:
+        return ""
+    has_appt = any(
+        str(t.get("task_kind") or "") in ("appointment", "prep_reminder") for t in items
+    )
+    other_cnt = sum(
+        1 for t in items if str(t.get("task_kind") or "") not in ("appointment", "prep_reminder")
+    )
+    if has_appt and other_cnt > 0:
+        return (
+            "Buenos días Veruska. Hoy tienes una cita importante y asuntos pendientes "
+            "en tu Telegram. ¡Que tengas un buen día!"
+        )
+    if has_appt:
+        return (
+            "Buenos días Veruska. Hoy tienes una cita o recordatorio importante. "
+            "Revisa tu Telegram para ver los papeles que necesitas. ¡Que tengas un buen día!"
+        )
+    n = len(items)
+    noun = "asunto importante" if n == 1 else "asuntos importantes"
+    return f"Buenos días Veruska. Hoy tienes {n} {noun} en tu Telegram. ¡Que tengas un buen día!"
+
+
 class SchedulerEngine:
     """Handles reminders, grace windows, Karim safety-net escalations, digests, and watchdog."""
 
@@ -276,10 +301,18 @@ class SchedulerEngine:
         try:
             await self.send_veruska_morning(items, today_iso)
             await self.db.set_state("last_morning_brief_date", today_iso)
-            return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed sending morning brief: %s", exc)
             return False
+
+        if self.ha is not None:
+            spoken = build_privacy_safe_alexa_morning_message(items)
+            if spoken:
+                try:
+                    await self.ha.send_alexa_alert(spoken)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Best-effort Alexa morning alert failed: %s", exc)
+        return True
 
     async def run_expiry_alerts(self, now: datetime) -> int:
         """Alert Veruska at 60, 30, and 7 days before document/contract/ID expiry."""

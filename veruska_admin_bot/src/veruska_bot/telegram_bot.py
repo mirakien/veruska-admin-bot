@@ -525,7 +525,7 @@ class TelegramAssistant:
             "• Traduzco todo lo que llega en catalán a español sencillo.\n"
             "• Puedes enviarme una 📸 foto o PDF de cualquier carta en papel.\n"
             "• Puedes enviarme un 🎤 mensaje de voz para preguntarme algo o redactar una respuesta.\n\n"
-            "Comandos rápidos: /pendientes · /buscar <palabra> · /resumen"
+            "Comandos rápidos: /pendientes · /gastos · /perfil · /buscar <palabra> · /resumen"
         )
 
     async def cmd_pendientes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
