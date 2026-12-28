@@ -129,6 +129,13 @@ CREATE TABLE IF NOT EXISTS system_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_profile (
+    field_key TEXT PRIMARY KEY,
+    field_value TEXT NOT NULL,
+    source_doc_id INTEGER,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -747,3 +754,48 @@ class Database:
             """
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+    async def set_profile_field(
+        self,
+        key: str,
+        value: str,
+        source_doc_id: int | None = None,
+        overwrite: bool = True,
+    ) -> bool:
+        clean_key = key.strip().lower()
+        clean_val = value.strip()
+        if not clean_key or not clean_val:
+            return False
+        if not overwrite:
+            async with self.conn.execute(
+                "SELECT field_value FROM user_profile WHERE field_key = ?", (clean_key,)
+            ) as cur:
+                existing = await cur.fetchone()
+                if existing and str(existing["field_value"]).strip():
+                    return False
+        await self.conn.execute(
+            """
+            INSERT INTO user_profile (field_key, field_value, source_doc_id, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(field_key) DO UPDATE SET
+                field_value = excluded.field_value,
+                source_doc_id = COALESCE(excluded.source_doc_id, user_profile.source_doc_id),
+                updated_at = excluded.updated_at
+            """,
+            (clean_key, clean_val, source_doc_id, _now_iso()),
+        )
+        await self.conn.commit()
+        return True
+
+    async def delete_profile_field(self, key: str) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM user_profile WHERE field_key = ?", (key.strip().lower(),)
+        )
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def get_profile(self) -> dict[str, str]:
+        async with self.conn.execute(
+            "SELECT field_key, field_value FROM user_profile ORDER BY field_key ASC"
+        ) as cur:
+            return {str(r["field_key"]): str(r["field_value"]) for r in await cur.fetchall()}

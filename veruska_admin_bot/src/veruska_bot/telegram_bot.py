@@ -262,6 +262,7 @@ class TelegramAssistant:
         app.add_handler(CommandHandler("buscar", self.cmd_buscar))
         app.add_handler(CommandHandler("resumen", self.cmd_resumen))
         app.add_handler(CommandHandler(["status", "estado", "statut"], self.cmd_status))
+        app.add_handler(CommandHandler(["perfil", "datos"], self.cmd_perfil))
         app.add_handler(CommandHandler("scan", self.cmd_scan))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
@@ -553,6 +554,60 @@ class TelegramAssistant:
             f"• Rattrapage historique : /scan 30 (ou jusqu'à /scan 90)"
         )
 
+    async def cmd_perfil(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        from veruska_bot.models import PROFILE_FIELDS
+
+        args = list(context.args or [])
+        if len(args) >= 2 and args[0].lower() in ("borrar", "eliminar", "delete"):
+            key = args[1].strip().lower()
+            deleted = await self.db.delete_profile_field(key)
+            if deleted:
+                await update.message.reply_text(f"🗑️ Dato <code>{html.escape(key)}</code> borrado de tu perfil local.", parse_mode="HTML")
+            else:
+                await update.message.reply_text(f"No encontré el dato «{key}» en tu perfil.")
+            return
+
+        if len(args) >= 2:
+            key = args[0].strip().lower()
+            val = " ".join(args[1:]).strip()
+            if key not in PROFILE_FIELDS:
+                valid = ", ".join(sorted(PROFILE_FIELDS.keys()))
+                await update.message.reply_text(
+                    f"Campo no reconocido: <code>{html.escape(key)}</code>\n\n"
+                    f"Campos válidos: <code>{valid}</code>",
+                    parse_mode="HTML",
+                )
+                return
+            await self.db.set_profile_field(key, val, overwrite=True)
+            label = PROFILE_FIELDS[key]
+            await update.message.reply_text(
+                f"✅ <b>{html.escape(label)}</b> guardado (solo en tu casa):\n<code>{html.escape(val)}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        prof = await self.db.get_profile()
+        if not prof:
+            await update.message.reply_text(
+                "🪪 <b>Tu perfil local está vacío</b>\n\n"
+                "Envíame una 📸 foto de tu NIE, padrón o tarjeta CatSalut y lo guardaré solo en tu casa.\n\n"
+                "También puedes añadirlo así:\n"
+                "<code>/perfil nie Y1234567X</code>\n"
+                "<code>/perfil phone +34 600 000 000</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        lines = ["🪪 <b>Tus datos guardados</b> <i>(toca para copiar)</i>\n"]
+        for key, label in PROFILE_FIELDS.items():
+            if key in prof:
+                lines.append(f"• <b>{html.escape(label)}</b>: <code>{html.escape(prof[key])}</code>")
+        lines.append("\n✏️ Cambiar: <code>/perfil campo valor</code>\n🗑️ Borrar: <code>/perfil borrar campo</code>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)
         if uid != self.settings.karim_telegram_id or not update.message:
@@ -697,8 +752,16 @@ class TelegramAssistant:
         else:
             tasks_summary = f"Hoy es {today.isoformat()}. Ninguna tarea pendiente."
         history = await self.db.get_conversation(uid, limit=12)
+        prof = await self.db.get_profile()
+        from veruska_bot.models import PROFILE_FIELDS
+
+        profile_summary = "\n".join(
+            f"- {PROFILE_FIELDS.get(k, k)}: {v}" for k, v in prof.items()
+        )
         try:
-            intent_res = await self.ai.understand_chat_or_voice(text, voice_bytes, history, tasks_summary)
+            intent_res = await self.ai.understand_chat_or_voice(
+                text, voice_bytes, history, tasks_summary, profile_summary=profile_summary
+            )
         except AIAnalysisError:
             await message.reply_text("Perdona, no te entendí bien. ¿Me lo puedes repetir?")
             return
@@ -746,8 +809,11 @@ class TelegramAssistant:
             if any(w in context_text.lower() for w in ("ajuntament", "generalitat", "gencat", "catalunya", "pagament"))
             else "es"
         )
+        prof = await self.db.get_profile()
         try:
-            draft_res = await self.ai.compose_formal_reply(user_intent, context_text, recipient_lang, voice_bytes)
+            draft_res = await self.ai.compose_formal_reply(
+                user_intent, context_text, recipient_lang, voice_bytes, profile_context=prof
+            )
         except AIAnalysisError:
             await message.reply_text("No pude redactar el borrador. Dime en una frase qué quieres responder.")
             return
@@ -774,8 +840,15 @@ class TelegramAssistant:
             except Exception:  # noqa: BLE001
                 to_email = None
         recipient_lang = "ca" if any(w in recipient_query.lower() for w in ("ajuntament", "generalitat", "escola", "gencat")) else "es"
+        prof = await self.db.get_profile()
         try:
-            draft_res = await self.ai.compose_formal_reply(instruction, f"Destinatario: {recipient_query}", recipient_lang, voice_bytes)
+            draft_res = await self.ai.compose_formal_reply(
+                instruction,
+                f"Destinatario: {recipient_query}",
+                recipient_lang,
+                voice_bytes,
+                profile_context=prof,
+            )
         except AIAnalysisError:
             await message.reply_text("No pude redactar el borrador ahora mismo. Inténtalo de nuevo en un momento.")
             return

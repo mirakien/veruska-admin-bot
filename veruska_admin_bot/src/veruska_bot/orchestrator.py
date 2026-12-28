@@ -295,6 +295,8 @@ class AdminOrchestrator:
             stats["archived"] += 1
             if triage.expiry_date:
                 stats["expiries_found"] += 1
+            for p_key, p_val in (triage.extracted_profile or {}).items():
+                await self.db.set_profile_field(p_key, p_val, source_doc_id=doc_id, overwrite=False)
             await self.db.record_processed_email(
                 msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
                 triage.classification, triage.urgency, triage.summary_es, doc_id,
@@ -431,6 +433,8 @@ class AdminOrchestrator:
             contact_email=triage.contact_email,
             expiry_date=triage.expiry_date,
         )
+        for p_key, p_val in (triage.extracted_profile or {}).items():
+            await self.db.set_profile_field(p_key, p_val, source_doc_id=doc_id, overwrite=False)
 
         cal_event_id: str | None = None
         if self.calendar is not None and triage.calendar_event is not None:

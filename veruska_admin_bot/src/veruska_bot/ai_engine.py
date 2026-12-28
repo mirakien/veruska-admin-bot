@@ -12,11 +12,54 @@ from pydantic import BaseModel, ValidationError
 
 from veruska_bot.models import (
     DRIVE_CATEGORIES,
+    PROFILE_FIELDS,
     ChatIntentResult,
     EmailMessage,
     ReplyDraftResult,
     TriageResult,
 )
+
+_FINANCIAL_CONTEXT_KEYWORDS = (
+    "banco",
+    "bank",
+    "caixa",
+    "bbva",
+    "santander",
+    "sabadell",
+    "iban",
+    "cuenta",
+    "domiciliación",
+    "domiciliacion",
+    "devolución",
+    "devolucion",
+    "pago",
+    "pagament",
+    "factura",
+    "recibo",
+    "rebut",
+    "reembolso",
+    "transferencia",
+    "pepper",
+    "hacienda",
+    "aeat",
+    "atc",
+)
+
+
+def filter_profile_for_email(profile: dict[str, str], context_text: str) -> dict[str, str]:
+    """Return only profile fields appropriate for the email context (never leak IBAN into unrelated emails)."""
+    if not profile:
+        return {}
+    lower = (context_text or "").lower()
+    is_financial = any(kw in lower for kw in _FINANCIAL_CONTEXT_KEYWORDS)
+    filtered: dict[str, str] = {}
+    for key, val in profile.items():
+        if not val:
+            continue
+        if key == "bank_iban" and not is_financial:
+            continue
+        filtered[key] = val
+    return filtered
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -49,6 +92,7 @@ Reglas estrictas:
 6. expiry_date: formato exacto YYYY-MM-DD si el documento tiene fecha de caducidad o renovación de contrato/seguro/NIE/pasaporte/tarjeta sanitaria/garantía (y clasifica NIE, pasaporte, TSI, contratos clave, pólizas y garantías en "00_Documentos_Importantes").
 7. Detecta si es una renovación automática o fin de prueba gratuita (is_subscription_renewal=true).
 8. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
+9. Si el documento es oficial/personal de Veruska (NIE, padrón, CatSalut/TSI, colegio de Aythana) y muestra claramente sus datos personales, extrae solo los presentes en extracted_profile con claves exactas de: nie, phone, address, catsalut_tsi, school_name, school_class, school_email, child_name. No inventes ni adivines nada.
 """
 
 
@@ -192,9 +236,19 @@ class AIEngine:
         original_context: str,
         recipient_language: str,
         voice_bytes: bytes | None = None,
+        profile_context: dict[str, str] | None = None,
     ) -> ReplyDraftResult:
         lang = "ca" if recipient_language.lower().startswith("ca") else "es"
         closing = "Atentament,\nVeruska Borda" if lang == "ca" else "Un cordial saludo,\nVeruska Borda"
+        safe_profile = filter_profile_for_email(profile_context or {}, f"{original_context}\n{user_intent}")
+        profile_block = ""
+        if safe_profile:
+            lines = [f"- {PROFILE_FIELDS.get(k, k)}: {v}" for k, v in safe_profile.items()]
+            profile_block = (
+                "\nDatos reales de Veruska disponibles (inclúyelos SOLO si son pertinentes para el trámite, p. ej. NIE/teléfono para banco o administración, clase/nombre de hija para colegio):\n"
+                + "\n".join(lines)
+                + "\n"
+            )
         system = (
             "Redacta un correo electrónico profesional, educado, claro y bien estructurado en nombre de Veruska Borda (Barcelona).\n"
             f"Idioma del correo saliente: {'catalán formal correcto' if lang == 'ca' else 'español formal correcto'}.\n"
@@ -213,7 +267,8 @@ class AIEngine:
         )
         parts: list[Any] = [
             (
-                f"Contexto del correo o documento original:\n{original_context[:6000]}\n\n"
+                f"Contexto del correo o documento original:\n{original_context[:6000]}\n"
+                f"{profile_block}\n"
                 f"Lo que quiere decir Veruska (texto): {user_intent or '(ver nota de voz adjunta)'}"
             )
         ]
@@ -227,6 +282,7 @@ class AIEngine:
         voice_bytes: bytes | None,
         history: list[dict[str, Any]],
         active_tasks_summary: str,
+        profile_summary: str = "",
     ) -> ChatIntentResult:
         system = (
             "Eres el asistente personal administrativo de Veruska en Telegram.\n"
@@ -250,8 +306,10 @@ class AIEngine:
             "- ask_question / general_chat: pregunta administrativa, explicación o charla normal."
         )
         hist_text = "\n".join(f"{h['role']}: {h['content']}" for h in history[-8:])
+        profile_section = f"\nDatos personales guardados de Veruska (si pregunta por su NIE, CatSalut, dirección, etc., dáselo directamente):\n{profile_summary}\n" if profile_summary else ""
         prompt = (
-            f"Tareas activas actuales:\n{active_tasks_summary}\n\n"
+            f"Tareas activas actuales:\n{active_tasks_summary}\n"
+            f"{profile_section}\n"
             f"Historial reciente:\n{hist_text or '(vacío)'}\n\n"
             f"Mensaje de Veruska: {text or '(nota de voz adjunta)'}"
         )

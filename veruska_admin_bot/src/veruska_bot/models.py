@@ -19,6 +19,19 @@ DRIVE_CATEGORIES: tuple[str, ...] = (
     "10_Otros_Documentos",
 )
 
+PROFILE_FIELDS: dict[str, str] = {
+    "full_name": "Nombre completo",
+    "nie": "NIE / DNI",
+    "phone": "Teléfono",
+    "address": "Dirección",
+    "catsalut_tsi": "Tarjeta sanitaria (CatSalut / TSI)",
+    "bank_iban": "IBAN",
+    "child_name": "Hija",
+    "school_name": "Escuela / Colegio",
+    "school_class": "Clase / Curso",
+    "school_email": "Email del colegio",
+}
+
 EmailClassification = Literal[
     "ignore",
     "phishing_warning",
@@ -56,6 +69,20 @@ class TriageResult(BaseModel):
     calendar_event: CalendarEventData | None = None
     phishing_reasons: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
+    extracted_profile: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("extracted_profile", mode="before")
+    @classmethod
+    def _validate_extracted_profile(cls, value: object) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            key = str(k).strip().lower()
+            val = str(v).strip() if v is not None else ""
+            if key in PROFILE_FIELDS and val and len(val) <= 200:
+                cleaned[key] = val
+        return cleaned
 
     @field_validator("due_date", "expiry_date", mode="before")
     @classmethod
