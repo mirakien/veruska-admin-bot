@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import html
+import inspect
 import io
 import logging
 from datetime import date, datetime, timedelta
@@ -17,6 +20,7 @@ from telegram.ext import (
 )
 
 from veruska_bot.ai_engine import AIAnalysisError, AIEngine
+from veruska_bot.barcelona_guide import lookup_barcelona_guide
 from veruska_bot.config import Settings
 from veruska_bot.db import Database
 from veruska_bot.drive_archiver import DriveArchiver
@@ -34,17 +38,30 @@ def build_veruska_task_keyboard(task_id: int, can_reply: bool = False) -> Inline
             InlineKeyboardButton("⏰ En 3 días", callback_data=f"snooze:{task_id}"),
         ],
         [
+            InlineKeyboardButton("🔊 Escuchar", callback_data=f"tts:{task_id}"),
             InlineKeyboardButton("❓ Explícame mejor", callback_data=f"explain:{task_id}"),
+        ],
+        [
             InlineKeyboardButton(
                 "✍️ Responder" if can_reply else "✍️ Preparar texto",
                 callback_data=f"reply:{task_id}",
             ),
-        ],
-        [
             InlineKeyboardButton("📩 Pasar a Karim", callback_data=f"karim:{task_id}"),
         ],
     ]
     return InlineKeyboardMarkup(rows)
+
+
+def build_pending_item_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Pagado / Hecho", callback_data=f"done:{task_id}"),
+                InlineKeyboardButton("🔊 Escuchar", callback_data=f"tts:{task_id}"),
+                InlineKeyboardButton("📩 Karim", callback_data=f"karim:{task_id}"),
+            ]
+        ]
+    )
 
 
 def build_phishing_keyboard(alert_id: str = "0") -> InlineKeyboardMarkup:
@@ -102,11 +119,12 @@ def format_veruska_card(
     calendar_added: bool = False,
     is_phishing: bool = False,
 ) -> str:
+    esc = html.escape
     if is_phishing:
-        reasons = "\n".join(f"• {r}" for r in triage.phishing_reasons[:3]) or "• Correo sospechoso"
+        reasons = "\n".join(f"• {esc(r)}" for r in triage.phishing_reasons[:3]) or "• Correo sospechoso"
         return (
-            f"🚨 POSIBLE ESTAFA — {triage.sender_org}\n\n"
-            f"💬 {triage.summary_es}\n"
+            f"🚨 <b>POSIBLE ESTAFA — {esc(triage.sender_org)}</b>\n\n"
+            f"💬 {esc(triage.summary_es)}\n"
             f"⚠️ Por qué parece falso:\n{reasons}\n\n"
             "👉 No hagas clic en ningún enlace ni pongas tus datos."
         )
@@ -126,33 +144,48 @@ def format_veruska_card(
     else:
         icon = "📄"
 
-    lines.append(f"{icon} {triage.title_es}")
-    lines.append(f"🏢 {triage.sender_org}")
+    lines.append(f"{icon} <b>{esc(triage.title_es)}</b>")
+    lines.append(f"🏢 {esc(triage.sender_org)}")
     lines.append("")
-    lines.append(f"💬 {triage.summary_es}")
+    lines.append(f"💬 {esc(triage.summary_es)}")
     if triage.action_es:
-        lines.append(f"👉 {triage.action_es}")
+        lines.append(f"👉 {esc(triage.action_es)}")
 
     details: list[str] = []
     if triage.amount is not None:
-        details.append(f"💰 {triage.amount:.2f} {triage.currency or 'EUR'}")
+        details.append(f"💰 <b>{triage.amount:.2f} {esc(triage.currency or 'EUR')}</b>")
     if triage.due_date:
-        details.append(f"⏳ Antes del {triage.due_date}")
+        details.append(f"⏳ Antes del <b>{esc(triage.due_date)}</b>")
+    if triage.expiry_date:
+        details.append(f"🪪 Caduca / renueva el <b>{esc(triage.expiry_date)}</b> (te avisaré antes)")
     if details:
         lines.append("")
         lines.extend(details)
 
     if triage.iban_or_payment_ref:
-        lines.append(f"🏦 Ref / IBAN: {triage.iban_or_payment_ref}")
+        lines.append(f"🏦 Ref / IBAN (toca para copiar): <code>{esc(triage.iban_or_payment_ref)}</code>")
     if calendar_added:
-        lines.append("📆 Añadido a tu Google Calendar")
+        lines.append("📆 Añadido a tu Google Calendar + recordatorio el día anterior")
+
+    guide = lookup_barcelona_guide(triage.sender_org, f"{triage.title_es} {triage.summary_es}")
+    if guide:
+        papers = ", ".join(esc(p) for p in guide.checklist[:3])
+        lines.append("")
+        lines.append(f"🏛️ <b>Guía {esc(guide.name)}</b>")
+        lines.append(f"📋 Papeles útiles: {papers}")
+        lines.append(f"🔗 Web oficial: {esc(guide.official_url)}")
 
     lines.append("")
-    lines.append(f"📁 Guardado en Drive ({triage.category})")
+    lines.append(f"📁 Guardado en Drive ({esc(triage.category)})")
     return "\n".join(lines)
 
 
-def _format_task_block(task: dict[str, Any], today: date) -> str:
+def _format_task_block(
+    task: dict[str, Any],
+    today: date,
+    iban_or_ref: str | None = None,
+    as_html: bool = False,
+) -> str:
     due_str = task.get("due_date")
     is_overdue = False
     if due_str:
@@ -168,14 +201,21 @@ def _format_task_block(task: dict[str, Any], today: date) -> str:
     else:
         badge = "📄"
 
-    block = [f"{badge} {task['title_es']}"]
+    title = html.escape(str(task["title_es"])) if as_html else str(task["title_es"])
+    block = [f"{badge} <b>{title}</b>\n" if as_html else f"{badge} {title}\n"]
     if task.get("amount") is not None:
-        block.append(f"💰 {task['amount']:.2f} {task.get('currency') or 'EUR'}")
+        amt = f"{task['amount']:.2f} {task.get('currency') or 'EUR'}"
+        block.append(f"💰 {html.escape(amt)}" if as_html else f"💰 {amt}")
     if due_str:
         suffix = " (¡vencida!)" if is_overdue else ""
-        block.append(f"⏳ Fecha límite: {due_str}{suffix}")
+        block.append(f"⏳ Fecha límite: {html.escape(str(due_str))}{suffix}" if as_html else f"⏳ Fecha límite: {due_str}{suffix}")
     else:
         block.append("⏳ Sin fecha límite")
+    if iban_or_ref:
+        if as_html:
+            block.append(f"🏦 IBAN / Ref (toca para copiar): <code>{html.escape(iban_or_ref)}</code>")
+        else:
+            block.append(f"🏦 IBAN / Ref: {iban_or_ref}")
     return "\n".join(block)
 
 
@@ -203,6 +243,7 @@ class TelegramAssistant:
         self._pending_reply_task: dict[int, int] = {}
         self._pending_edit_draft: dict[int, int] = {}
         self._pending_manual_email_draft: dict[int, int] = {}
+        self._scan_lock = asyncio.Lock()
         self._bot_ref: Any = None
 
     def bind_bot(self, bot: Any) -> None:
@@ -221,6 +262,7 @@ class TelegramAssistant:
         app.add_handler(CommandHandler("buscar", self.cmd_buscar))
         app.add_handler(CommandHandler("resumen", self.cmd_resumen))
         app.add_handler(CommandHandler(["status", "estado", "statut"], self.cmd_status))
+        app.add_handler(CommandHandler("scan", self.cmd_scan))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
         app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
@@ -255,7 +297,43 @@ class TelegramAssistant:
         await self._bot_ref.send_message(
             chat_id=self.settings.veruska_telegram_id,
             text=text,
+            parse_mode="HTML",
             reply_markup=kb,
+        )
+
+    async def send_veruska_morning_brief(self, items: list[dict[str, Any]], today_iso: str) -> None:
+        if not self._bot_ref or not items:
+            return
+        today = date.fromisoformat(today_iso[:10])
+        blocks = [_format_task_block(t, today, as_html=True) for t in items[:5]]
+        text = (
+            "☀️ <b>¡Buenos días Veruska!</b>\n"
+            f"Hoy tienes {len(items)} cosa(s) importante(s):\n\n"
+            + "\n\n".join(blocks)
+            + "\n\n✨ ¡Que tengas un gran día!"
+        )
+        await self._bot_ref.send_message(
+            chat_id=self.settings.veruska_telegram_id,
+            text=text,
+            parse_mode="HTML",
+        )
+
+    async def send_veruska_expiry_alert(self, doc: dict[str, Any], stage: str, days_left: int) -> None:
+        if not self._bot_ref:
+            return
+        icon = "🚨" if days_left <= 7 else "🪪"
+        when = "¡Ya ha caducado!" if days_left < 0 else f"Caduca en {days_left} días ({doc['expiry_date']})"
+        text = (
+            f"{icon} <b>Aviso de caducidad / renovación</b>\n\n"
+            f"📄 <b>{html.escape(str(doc['title']))}</b>\n"
+            f"🏢 {html.escape(str(doc['sender_org']))}\n"
+            f"⏳ {html.escape(when)}\n\n"
+            "👉 Si necesitas ayuda para renovarlo o cancelarlo, dímelo o pásaselo a Karim."
+        )
+        await self._bot_ref.send_message(
+            chat_id=self.settings.veruska_telegram_id,
+            text=text,
+            parse_mode="HTML",
         )
 
     async def send_veruska_reminder(self, task: dict[str, Any], stage: str) -> None:
@@ -423,9 +501,19 @@ class TelegramAssistant:
             await update.message.reply_text("✨ ¡Todo al día! No tienes nada pendiente.")
             return
         today = datetime.now(ZoneInfo(self.settings.timezone)).date()
-        blocks = [_format_task_block(t, today) for t in tasks[:15]]
-        header = f"📌 Tienes {len(tasks)} asunto(s) pendiente(s):"
-        await update.message.reply_text(f"{header}\n\n" + "\n\n".join(blocks))
+        await update.message.reply_text(f"📌 Tienes {len(tasks)} asunto(s) pendiente(s):")
+        for task in tasks[:8]:
+            doc = await self.db.get_document(int(task["document_id"])) if task.get("document_id") else None
+            iban = doc.get("iban_or_ref") if doc else None
+            card = _format_task_block(task, today, iban_or_ref=iban, as_html=True)
+            await update.message.reply_text(
+                card,
+                parse_mode="HTML",
+                reply_markup=build_pending_item_keyboard(int(task["id"])),
+            )
+        if len(tasks) > 8:
+            extra = "\n".join(f"• {t['title_es']}" for t in tasks[8:15])
+            await update.message.reply_text(f"➕ Otros pendientes:\n\n{extra}")
 
     async def cmd_buscar(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)
@@ -461,8 +549,41 @@ class TelegramAssistant:
             f"🤖 Statut Assistant Veruska\n\n"
             f"• Santé Google/Gmail : {health}\n"
             f"• Dernier scan réussi : {last_ok}\n"
-            f"• Tâches actives : {len(tasks)} (dont {urgent_cnt} urgente(s))"
+            f"• Tâches actives : {len(tasks)} (dont {urgent_cnt} urgente(s))\n"
+            f"• Rattrapage historique : /scan 30 (ou jusqu'à /scan 90)"
         )
+
+    async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid != self.settings.karim_telegram_id or not update.message:
+            return
+        if self.orchestrator is None:
+            await update.message.reply_text("⚠️ Connexion Google pas encore prête.")
+            return
+        days = 30
+        if context.args:
+            try:
+                days = max(1, min(90, int(context.args[0])))
+            except ValueError:
+                await update.message.reply_text("Usage : /scan 30 (nombre de jours entre 1 et 90)")
+                return
+        if self._scan_lock.locked():
+            await update.message.reply_text("⏳ Un rattrapage est déjà en cours, attendez la fin.")
+            return
+        async with self._scan_lock:
+            await update.message.reply_text(
+                f"📥 Rattrapage silencieux des {days} derniers jours lancé (sans spammer Veruska)..."
+            )
+            now = datetime.now(ZoneInfo(self.settings.timezone))
+            stats = await self.orchestrator.backfill_gmail_silently(days, now)
+            await update.message.reply_text(
+                f"✅ Rattrapage terminé ({days} jours)\n\n"
+                f"• 📁 Documents archivés dans Drive : {stats.get('archived', 0)}\n"
+                f"• 📌 Tâches / factures créées : {stats.get('tasks_created', 0)}\n"
+                f"• 🪪 Expirations détectées : {stats.get('expiries_found', 0)}\n"
+                f"• ⚠️ Erreurs : {stats.get('errors', 0)}\n\n"
+                "📊 Google Sheet `Control_Facturas_Veruska` et capteurs Home Assistant mis à jour."
+            )
 
     async def _search_and_send_docs(
         self, message: Any, bot: Any, chat_id: int, query: str
@@ -512,7 +633,7 @@ class TelegramAssistant:
                 if result.get("task_id")
                 else None
             )
-            await update.message.reply_text(card, reply_markup=kb)
+            await update.message.reply_text(card, parse_mode="HTML", reply_markup=kb)
         except AIAnalysisError:
             await update.message.reply_text(
                 "😅 No pude leer bien la foto. ¿Puedes intentar sacar otra con un poco más de luz?"
@@ -587,6 +708,24 @@ class TelegramAssistant:
             return
 
         await message.reply_text(intent_res.reply_es)
+        if voice_bytes is not None and getattr(self.settings, "enable_voice_replies", False):
+            await self._send_tts_audio(bot, uid, intent_res.reply_es, title="Respuesta de tu asistente")
+
+    async def _safe_refresh_dashboards(self) -> None:
+        fn = getattr(self.orchestrator, "refresh_dashboards", None)
+        if fn is not None and inspect.iscoroutinefunction(fn):
+            await fn()
+
+    async def _send_tts_audio(self, bot: Any, chat_id: int, text: str, title: str = "Explicación") -> bool:
+        try:
+            wav_bytes = await self.ai.synthesize_speech_es(text)
+            bio = io.BytesIO(wav_bytes)
+            bio.name = "explicacion.wav"
+            await bot.send_audio(chat_id=chat_id, audio=bio, filename="explicacion.wav", title=title)
+            return True
+        except AIAnalysisError as exc:
+            logger.warning("TTS synthesis failed: %s", exc)
+            return False
 
     async def _compose_and_show_draft(
         self, message: Any, uid: int, task_id: int, user_intent: str, voice_bytes: bytes | None
@@ -711,8 +850,31 @@ class TelegramAssistant:
             await self.db.update_task_status(tid, "done")
             if self.ha and task.get("ha_todo_uid"):
                 await self.ha.complete_todo(str(task["ha_todo_uid"]))
+            await self._safe_refresh_dashboards()
             await query.answer("¡Genial! Marcado como hecho ✅")
             await query.edit_message_reply_markup(reply_markup=None)
+            return
+
+        if action == "tts":
+            tid = int(target)
+            task = await self.db.get_task(tid)
+            if not task:
+                await query.answer("No encontré esta tarea.")
+                return
+            await query.answer("🎧 Preparando audio...")
+            due_part = f" Fecha límite: {task['due_date']}." if task.get("due_date") else ""
+            amt_part = (
+                f" Importe: {task['amount']:.2f} {task.get('currency') or 'euros'}."
+                if task.get("amount") is not None
+                else ""
+            )
+            spoken = f"Hola Veruska. Sobre {task['title_es']}. {task['description_es']}.{amt_part}{due_part}"
+            ok = await self._send_tts_audio(context.bot, uid, spoken, title=str(task["title_es"])[:40])
+            if not ok:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text="😅 No pude generar el audio ahora mismo, pero tienes todo el resumen justo arriba.",
+                )
             return
 
         if action == "snooze":
@@ -838,6 +1000,7 @@ class TelegramAssistant:
             await self.db.update_task_status(tid, "handled_by_karim")
             if self.ha and task.get("ha_todo_uid"):
                 await self.ha.complete_todo(str(task["ha_todo_uid"]))
+            await self._safe_refresh_dashboards()
             await query.answer("Noté, vous prenez la main ✅")
             await query.edit_message_reply_markup(reply_markup=None)
             await context.bot.send_message(

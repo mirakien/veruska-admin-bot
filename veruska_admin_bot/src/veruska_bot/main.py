@@ -125,7 +125,10 @@ async def run_bot() -> None:
         notify_karim=assistant.send_karim_alert,
         send_veruska_digest=assistant.send_veruska_weekly_digest,
         send_karim_digest=assistant.send_karim_weekly_digest,
+        send_veruska_morning=assistant.send_veruska_morning_brief,
+        send_veruska_expiry=assistant.send_veruska_expiry_alert,
         karim_weekly_digest=settings.karim_weekly_digest,
+        enable_morning_brief=settings.enable_morning_brief,
         timezone=settings.timezone,
     )
 
@@ -208,8 +211,12 @@ async def run_bot() -> None:
         while not stop_event.is_set():
             now = datetime.now(tz)
             try:
-                await scheduler.run_reminder_and_escalation_tick(now)
+                tick_stats = await scheduler.run_reminder_and_escalation_tick(now)
+                await scheduler.run_morning_brief_if_due(now)
+                await scheduler.run_expiry_alerts(now)
                 await scheduler.run_weekly_digest_if_due(now)
+                if tick_stats.get("ha_synced", 0) > 0 and orchestrator is not None:
+                    await orchestrator.refresh_dashboards()
             except Exception:
                 logger.exception("Scheduler tick error")
             try:
