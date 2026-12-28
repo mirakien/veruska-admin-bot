@@ -121,3 +121,37 @@ def test_build_raw_mime_produces_clean_multipart_html_and_plain_email():
     content_types = [part.get_content_type() for part in parsed.walk() if not part.is_multipart()]
     assert "text/plain" in content_types
     assert "text/html" in content_types
+
+
+async def test_gmail_service_serializes_concurrent_httplib2_calls():
+    import asyncio
+    import threading
+    import time
+
+    active = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+
+    def _slow_call(ret):
+        nonlocal active, max_concurrent
+        with guard:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return ret
+
+    client = MagicMock()
+    client.users.return_value.messages.return_value.list.return_value.execute.side_effect = (
+        lambda: _slow_call({"messages": []})
+    )
+    client.users.return_value.threads.return_value.get.return_value.execute.side_effect = (
+        lambda: _slow_call({"messages": []})
+    )
+    svc = GmailService(client)
+    await asyncio.gather(
+        svc.fetch_recent_messages("inbox", 7),
+        svc.has_external_reply("thr-1", "m-1"),
+    )
+    assert max_concurrent == 1

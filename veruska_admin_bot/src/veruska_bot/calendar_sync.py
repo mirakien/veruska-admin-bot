@@ -21,6 +21,7 @@ class CalendarSync:
         self._client = calendar_client
         self._db = db
         self.timezone = timezone
+        self._io_lock = asyncio.Lock()
 
     def _normalize_times(self, event: CalendarEventData) -> tuple[dict[str, str], dict[str, str]]:
         tz = ZoneInfo(self.timezone)
@@ -74,9 +75,10 @@ class CalendarSync:
         if event.location:
             body["location"] = event.location
 
-        created = await asyncio.to_thread(
-            lambda: self._client.events().insert(calendarId="primary", body=body).execute()
-        )
+        async with self._io_lock:
+            created = await asyncio.to_thread(
+                lambda: self._client.events().insert(calendarId="primary", body=body).execute()
+            )
         event_id = str(created["id"])
         await self._db.record_calendar_event(source_key, event_id)
         return event_id

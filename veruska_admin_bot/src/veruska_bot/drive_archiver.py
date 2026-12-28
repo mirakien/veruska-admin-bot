@@ -100,6 +100,12 @@ class DriveArchiver:
         self._client = drive_client
         self.root_folder_name = root_folder_name
         self._folder_cache: dict[tuple[str | None, str], str] = {}
+        # google-api-python-client (httplib2) is NOT thread-safe; serialize all calls on this client
+        self._io_lock = asyncio.Lock()
+
+    async def _run_sync(self, fn: Any) -> Any:
+        async with self._io_lock:
+            return await asyncio.to_thread(fn)
 
     def _find_or_create_folder_sync(self, name: str, parent_id: str | None) -> str:
         cache_key = (parent_id, name)
@@ -143,7 +149,7 @@ class DriveArchiver:
             cat_id = self._find_or_create_folder_sync(safe_cat, root_id)
             return self._find_or_create_folder_sync(safe_year, cat_id)
 
-        return await asyncio.to_thread(_ensure)
+        return await self._run_sync(_ensure)
 
     async def upload_bytes(
         self,
@@ -165,7 +171,7 @@ class DriveArchiver:
             )
             return str(created["id"]), str(created.get("webViewLink") or "")
 
-        return await asyncio.to_thread(_upload)
+        return await self._run_sync(_upload)
 
     async def download_bytes(self, file_id: str) -> tuple[bytes, str, str]:
         def _download() -> tuple[bytes, str, str]:
@@ -177,7 +183,7 @@ class DriveArchiver:
                 str(meta.get("mimeType") or "application/octet-stream"),
             )
 
-        return await asyncio.to_thread(_download)
+        return await self._run_sync(_download)
 
     @staticmethod
     def _safe_csv_cell(val: object) -> str:
@@ -249,4 +255,4 @@ class DriveArchiver:
             )
             return str(created["id"]), str(created.get("webViewLink") or "")
 
-        return await asyncio.to_thread(_sync)
+        return await self._run_sync(_sync)

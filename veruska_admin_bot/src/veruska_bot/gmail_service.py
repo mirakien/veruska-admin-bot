@@ -164,6 +164,12 @@ class GmailService:
     def __init__(self, gmail_client: Any) -> None:
         self._client = gmail_client
         self._label_cache: dict[str, str] = {}
+        # google-api-python-client (httplib2) is NOT thread-safe; serialize all calls on this client
+        self._io_lock = asyncio.Lock()
+
+    async def _run_sync(self, fn: Any) -> Any:
+        async with self._io_lock:
+            return await asyncio.to_thread(fn)
 
     def _get_or_create_label_sync(self, label_name: str) -> str:
         if label_name in self._label_cache:
@@ -199,7 +205,7 @@ class GmailService:
                 userId="me", id=message_id, body={"addLabelIds": [label_id]}
             ).execute()
 
-        await asyncio.to_thread(_apply)
+        await self._run_sync(_apply)
 
     async def recover_from_trash_to_archive(self, message_id: str) -> None:
         """Pull important deleted message out of Trash into Archive with AdminBot/Recuperado."""
@@ -213,7 +219,7 @@ class GmailService:
                 body={"removeLabelIds": ["INBOX"], "addLabelIds": [label_id]},
             ).execute()
 
-        await asyncio.to_thread(_recover)
+        await self._run_sync(_recover)
 
     def _extract_parts_sync(
         self, message_id: str, payload: dict[str, Any]
@@ -348,7 +354,7 @@ class GmailService:
                 )
             return results
 
-        return await asyncio.to_thread(_fetch)
+        return await self._run_sync(_fetch)
 
     @staticmethod
     def _build_raw_mime(
@@ -402,7 +408,7 @@ class GmailService:
         if thread_id:
             payload["threadId"] = thread_id
 
-        res = await asyncio.to_thread(
+        res = await self._run_sync(
             lambda: self._client.users().messages().send(userId="me", body=payload).execute()
         )
         return str(res["id"]), str(res.get("threadId") or thread_id or "")
@@ -449,7 +455,7 @@ class GmailService:
                     return True
             return False
 
-        return await asyncio.to_thread(_check)
+        return await self._run_sync(_check)
 
     async def create_draft(
         self,
@@ -464,7 +470,7 @@ class GmailService:
         if thread_id:
             message_obj["threadId"] = thread_id
 
-        res = await asyncio.to_thread(
+        res = await self._run_sync(
             lambda: self._client.users()
             .drafts()
             .create(userId="me", body={"message": message_obj})
@@ -499,4 +505,4 @@ class GmailService:
                         return addr
             return None
 
-        return await asyncio.to_thread(_search)
+        return await self._run_sync(_search)
