@@ -132,6 +132,7 @@ async def run_bot() -> None:
         send_karim_digest=assistant.send_karim_weekly_digest,
         send_veruska_morning=assistant.send_veruska_morning_brief,
         send_veruska_expiry=assistant.send_veruska_expiry_alert,
+        send_veruska_followup=assistant.send_veruska_email_followup,
         karim_weekly_digest=settings.karim_weekly_digest,
         enable_morning_brief=settings.enable_morning_brief,
         timezone=settings.timezone,
@@ -172,6 +173,7 @@ async def run_bot() -> None:
                 assistant.gmail = gmail
                 assistant.drive = drive
                 assistant.orchestrator = orchestrator
+                scheduler.gmail = gmail
                 loaded_token_mtime = auth.token_mtime()
             return True
         except GoogleAuthError as exc:
@@ -219,6 +221,7 @@ async def run_bot() -> None:
                 tick_stats = await scheduler.run_reminder_and_escalation_tick(now)
                 await scheduler.run_morning_brief_if_due(now)
                 await scheduler.run_expiry_alerts(now)
+                await scheduler.run_sent_email_followups(now)
                 await scheduler.run_weekly_digest_if_due(now)
                 if ha is not None:
                     await ha.publish_dashboard_sensors(await db.list_active_tasks())

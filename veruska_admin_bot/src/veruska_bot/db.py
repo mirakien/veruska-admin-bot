@@ -114,6 +114,10 @@ CREATE TABLE IF NOT EXISTS draft_replies (
     summary_es TEXT NOT NULL,
     attachment_doc_ids TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending_confirm',
+    sent_at TEXT,
+    sent_thread_id TEXT,
+    sent_message_id TEXT,
+    followup_status TEXT NOT NULL DEFAULT 'none',
     created_at TEXT NOT NULL
 );
 
@@ -195,6 +199,10 @@ class Database:
             "ALTER TABLE tasks ADD COLUMN needs_initial_alert INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'action'",
             "ALTER TABLE draft_replies ADD COLUMN attachment_doc_ids TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE draft_replies ADD COLUMN sent_at TEXT",
+            "ALTER TABLE draft_replies ADD COLUMN sent_thread_id TEXT",
+            "ALTER TABLE draft_replies ADD COLUMN sent_message_id TEXT",
+            "ALTER TABLE draft_replies ADD COLUMN followup_status TEXT NOT NULL DEFAULT 'none'",
         ):
             try:
                 await self._conn.execute(ddl)
@@ -606,6 +614,48 @@ class Database:
         await self.conn.execute(
             "UPDATE draft_replies SET body_formal = ?, summary_es = ? WHERE id = ?",
             (body_formal, summary_es, draft_id),
+        )
+        await self.conn.commit()
+
+    async def mark_draft_sent(
+        self,
+        draft_id: int,
+        sent_message_id: str,
+        sent_thread_id: str | None,
+        sent_at: str,
+    ) -> None:
+        followup = "watching" if sent_thread_id else "none"
+        await self.conn.execute(
+            """
+            UPDATE draft_replies
+            SET status = 'sent',
+                sent_message_id = ?,
+                sent_thread_id = COALESCE(?, gmail_thread_id),
+                sent_at = ?,
+                followup_status = ?
+            WHERE id = ?
+            """,
+            (sent_message_id, sent_thread_id, sent_at, followup, draft_id),
+        )
+        await self.conn.commit()
+
+    async def list_watching_sent_drafts(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM draft_replies
+            WHERE status = 'sent'
+              AND followup_status = 'watching'
+              AND sent_at IS NOT NULL
+              AND COALESCE(sent_thread_id, gmail_thread_id) IS NOT NULL
+            ORDER BY sent_at ASC
+            """
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def update_draft_followup_status(self, draft_id: int, followup_status: str) -> None:
+        await self.conn.execute(
+            "UPDATE draft_replies SET followup_status = ? WHERE id = ?",
+            (followup_status, draft_id),
         )
         await self.conn.commit()
 

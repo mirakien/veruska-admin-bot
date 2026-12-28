@@ -385,7 +385,7 @@ class GmailService:
             )
         return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
-    async def send_email(
+    async def send_email_detailed(
         self,
         to_email: str,
         subject: str,
@@ -393,7 +393,7 @@ class GmailService:
         thread_id: str | None = None,
         reply_to_message_id: str | None = None,
         attachments: list[Attachment] | None = None,
-    ) -> str:
+    ) -> tuple[str, str]:
         raw = self._build_raw_mime(
             to_email, subject, body, reply_to_message_id, attachments=attachments
         )
@@ -404,7 +404,49 @@ class GmailService:
         res = await asyncio.to_thread(
             lambda: self._client.users().messages().send(userId="me", body=payload).execute()
         )
-        return str(res["id"])
+        return str(res["id"]), str(res.get("threadId") or thread_id or "")
+
+    async def send_email(
+        self,
+        to_email: str,
+        subject: str,
+        body: str,
+        thread_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> str:
+        msg_id, _ = await self.send_email_detailed(
+            to_email,
+            subject,
+            body,
+            thread_id=thread_id,
+            reply_to_message_id=reply_to_message_id,
+            attachments=attachments,
+        )
+        return msg_id
+
+    async def has_external_reply(self, thread_id: str, sent_message_id: str) -> bool:
+        """Return True if any non-SENT/non-DRAFT reply arrived in `thread_id` after `sent_message_id`."""
+        def _check() -> bool:
+            thread = (
+                self._client.users()
+                .threads()
+                .get(userId="me", id=thread_id, format="minimal")
+                .execute()
+            )
+            messages = list(thread.get("messages") or [])
+            start_idx = 0
+            for idx, m in enumerate(messages):
+                if str(m.get("id")) == sent_message_id:
+                    start_idx = idx + 1
+                    break
+            for m in messages[start_idx:]:
+                labels = set(m.get("labelIds") or [])
+                if "SENT" not in labels and "DRAFT" not in labels:
+                    return True
+            return False
+
+        return await asyncio.to_thread(_check)
 
     async def create_draft(
         self,

@@ -99,6 +99,17 @@ def build_draft_keyboard(draft_id: int, has_email: bool) -> InlineKeyboardMarkup
     )
 
 
+def build_followup_keyboard(draft_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔁 Relanzar email", callback_data=f"fup_retry:{draft_id}"),
+                InlineKeyboardButton("✅ Ya respondieron", callback_data=f"fup_done:{draft_id}"),
+            ]
+        ]
+    )
+
+
 def build_karim_escalation_keyboard(
     task_id: int, document_id: int | None
 ) -> InlineKeyboardMarkup:
@@ -335,6 +346,24 @@ class TelegramAssistant:
             chat_id=self.settings.veruska_telegram_id,
             text=text,
             parse_mode="HTML",
+        )
+
+    async def send_veruska_email_followup(self, draft: dict[str, Any]) -> None:
+        if not self._bot_ref:
+            return
+        to_email = html.escape(str(draft.get("to_email") or ""))
+        subject = html.escape(str(draft.get("subject") or ""))
+        text = (
+            "📬 <b>¿Te han contestado?</b>\n\n"
+            f"Hace 5 días laborables escribiste a <code>{to_email}</code>\n"
+            f"📌 <b>{subject}</b>\n\n"
+            "👉 Aún no ha llegado respuesta. ¿Quieres que les envíe un recordatorio educado?"
+        )
+        await self._bot_ref.send_message(
+            chat_id=self.settings.veruska_telegram_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=build_followup_keyboard(int(draft["id"])),
         )
 
     async def send_veruska_reminder(self, task: dict[str, Any], stage: str) -> None:
@@ -1175,15 +1204,28 @@ class TelegramAssistant:
                 return
             if action == "send":
                 attachments = await self._download_draft_attachments(draft)
-                await self.gmail.send_email(
-                    to_email=str(draft["to_email"]),
-                    subject=str(draft["subject"]),
-                    body=str(draft["body_formal"]),
-                    thread_id=draft.get("gmail_thread_id"),
-                    reply_to_message_id=draft.get("gmail_message_id"),
-                    attachments=attachments or None,
-                )
-                await self.db.update_draft_status(did, "sent")
+                detailed_fn = getattr(self.gmail, "send_email_detailed", None)
+                if inspect.iscoroutinefunction(detailed_fn):
+                    sent_msg_id, sent_thread_id = await detailed_fn(
+                        to_email=str(draft["to_email"]),
+                        subject=str(draft["subject"]),
+                        body=str(draft["body_formal"]),
+                        thread_id=draft.get("gmail_thread_id"),
+                        reply_to_message_id=draft.get("gmail_message_id"),
+                        attachments=attachments or None,
+                    )
+                else:
+                    sent_msg_id = await self.gmail.send_email(
+                        to_email=str(draft["to_email"]),
+                        subject=str(draft["subject"]),
+                        body=str(draft["body_formal"]),
+                        thread_id=draft.get("gmail_thread_id"),
+                        reply_to_message_id=draft.get("gmail_message_id"),
+                        attachments=attachments or None,
+                    )
+                    sent_thread_id = draft.get("gmail_thread_id")
+                now_iso = datetime.now(ZoneInfo(self.settings.timezone)).isoformat()
+                await self.db.mark_draft_sent(did, str(sent_msg_id), sent_thread_id or None, now_iso)
                 await query.answer("¡Email enviado! 📤")
                 att_note = f" (con {len(attachments)} adjunto(s) 📎)" if attachments else ""
                 await query.edit_message_text(f"✅ Email enviado a {draft['to_email']}{att_note}.")
@@ -1201,6 +1243,55 @@ class TelegramAssistant:
                 await query.answer("Guardado en borradores de Gmail 📝")
                 await query.edit_message_text(f"📝 Borrador guardado en Gmail para {draft['to_email']}.")
                 return
+
+        if action == "fup_done":
+            did = int(target)
+            await self.db.update_draft_followup_status(did, "dismissed")
+            await query.answer("Perfecto, seguimiento cerrado ✅")
+            await self._dismiss_message(query, "✅ <b>Seguimiento cerrado</b>")
+            return
+
+        if action == "fup_retry":
+            did = int(target)
+            orig = await self.db.get_draft_reply(did)
+            if not orig:
+                await query.answer("No encontré ese correo.")
+                return
+            await query.answer("Preparando recordatorio educado ✍️")
+            prof = await self.db.get_profile()
+            try:
+                draft_res = await self.ai.compose_formal_reply(
+                    "Escribe un breve y educado recordatorio preguntando si han podido revisar mi correo anterior.",
+                    f"Correo anterior enviado a {orig.get('to_email')}:\nAsunto: {orig['subject']}\n{orig['body_formal']}",
+                    str(orig.get("target_language") or "es"),
+                    profile_context=prof,
+                )
+            except AIAnalysisError:
+                await context.bot.send_message(
+                    chat_id=uid, text="😅 No pude preparar el recordatorio ahora mismo. Inténtalo en un momento."
+                )
+                return
+            thread_id = orig.get("sent_thread_id") or orig.get("gmail_thread_id")
+            new_id = await self.db.create_draft_reply(
+                gmail_thread_id=thread_id,
+                gmail_message_id=orig.get("gmail_message_id"),
+                to_email=orig.get("to_email"),
+                subject=draft_res.subject,
+                target_language=draft_res.target_language,
+                body_formal=draft_res.body_formal,
+                summary_es=draft_res.summary_es,
+            )
+            await self.db.update_draft_followup_status(did, "dismissed")
+            if query.message is not None:
+                await self._send_draft_preview(
+                    query.message,
+                    new_id,
+                    orig.get("to_email"),
+                    draft_res.subject,
+                    draft_res.body_formal,
+                    draft_res.summary_es,
+                )
+            return
 
         if action == "scam_ign":
             await query.answer("Perfecto, ignorado ✅")
