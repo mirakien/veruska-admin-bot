@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 DRIVE_CATEGORIES: tuple[str, ...] = (
     "00_Documentos_Importantes",
@@ -42,6 +43,72 @@ EmailClassification = Literal[
 ]
 
 Urgency = Literal["low", "medium", "high", "critical"]
+
+
+_FAILING_GRADE_RE = re.compile(
+    r"(?<!\w)(?:na|no\s+assolit|insuficien(?:t|te)|suspens[oa]?|necesita\s+mejorar|cal\s+millorar)(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def is_failing_grade(grade_text: str | None, grade_numeric: float | None) -> bool:
+    """Detect Catalan (NA/No assolit/Insuficient) or numeric (<5.0) below-average school grades."""
+    if grade_numeric is not None:
+        return float(grade_numeric) < 5.0
+    text = (grade_text or "").strip()
+    if not text:
+        return False
+    if _FAILING_GRADE_RE.search(text):
+        return True
+    m = re.match(r"^(\d+(?:[.,]\d+)?)(?:\s*/\s*10)?$", text)
+    if m:
+        try:
+            return float(m.group(1).replace(",", ".")) < 5.0
+        except ValueError:
+            return False
+    return False
+
+
+class SchoolGradeEntry(BaseModel):
+    subject: str
+    grade_text: str
+    grade_numeric: float | None = None
+    term: str | None = None
+    comment_es: str | None = None
+    is_below_average: bool = False
+
+    @model_validator(mode="after")
+    def _sync_below_average(self) -> SchoolGradeEntry:
+        if is_failing_grade(self.grade_text, self.grade_numeric):
+            self.is_below_average = True
+        return self
+
+
+SchoolEventType = Literal["exam", "homework", "absence", "trip", "meeting", "message"]
+
+
+class SchoolEventEntry(BaseModel):
+    event_type: SchoolEventType = "message"
+    title_es: str
+    event_date: str | None = None
+    summary_es: str = ""
+
+    @field_validator("event_date", mode="before")
+    @classmethod
+    def _validate_event_date(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return date.fromisoformat(text[:10]).isoformat()
+            except ValueError:
+                return None
+        return None
 
 
 class CalendarEventData(BaseModel):
@@ -104,6 +171,8 @@ class TriageResult(BaseModel):
     phishing_reasons: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     extracted_profile: ExtractedProfile | None = None
+    school_grades: list[SchoolGradeEntry] = Field(default_factory=list)
+    school_events: list[SchoolEventEntry] = Field(default_factory=list)
 
     @field_validator("extracted_profile", mode="before")
     @classmethod
