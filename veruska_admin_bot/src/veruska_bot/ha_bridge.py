@@ -145,3 +145,79 @@ class HomeAssistantBridge:
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("HA send_alexa_alert failed: %s", exc)
             return False
+
+    async def publish_dashboard_sensors(self, active_tasks: list[dict[str, Any]]) -> bool:
+        """Push live finance/admin sensors directly to Home Assistant for dashboard cards."""
+        bills = [t for t in active_tasks if t.get("amount") is not None]
+        total_eur = round(
+            sum(
+                float(t["amount"])
+                for t in bills
+                if str(t.get("currency") or "EUR").upper() == "EUR"
+            ),
+            2,
+        )
+        dated = sorted(
+            [t for t in active_tasks if t.get("due_date")],
+            key=lambda x: str(x["due_date"]),
+        )
+        next_due = str(dated[0]["due_date"])[:10] if dated else "none"
+        next_title = str(dated[0]["title_es"]) if dated else ""
+
+        sensors = [
+            (
+                "sensor.veruska_factures_en_attente",
+                {
+                    "state": str(len(active_tasks)),
+                    "attributes": {
+                        "friendly_name": "Veruska — Affaires en attente",
+                        "icon": "mdi:file-document-alert",
+                        "bills_count": len(bills),
+                        "items": [
+                            {
+                                "title": t["title_es"],
+                                "amount": t.get("amount"),
+                                "due_date": t.get("due_date"),
+                                "urgency": t.get("urgency"),
+                            }
+                            for t in active_tasks[:15]
+                        ],
+                    },
+                },
+            ),
+            (
+                "sensor.veruska_total_a_payer_eur",
+                {
+                    "state": str(total_eur),
+                    "attributes": {
+                        "friendly_name": "Veruska — Total factures à payer",
+                        "unit_of_measurement": "EUR",
+                        "device_class": "monetary",
+                        "icon": "mdi:currency-eur",
+                    },
+                },
+            ),
+            (
+                "sensor.veruska_prochaine_echeance",
+                {
+                    "state": next_due,
+                    "attributes": {
+                        "friendly_name": "Veruska — Prochaine échéance",
+                        "icon": "mdi:calendar-alert",
+                        "title": next_title,
+                    },
+                },
+            ),
+        ]
+        try:
+            for entity_id, payload in sensors:
+                resp = await self._client.post(
+                    f"{self.base_url}/states/{entity_id}",
+                    headers=self._headers(),
+                    json=payload,
+                )
+                resp.raise_for_status()
+            return True
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("HA publish_dashboard_sensors failed: %s", exc)
+            return False

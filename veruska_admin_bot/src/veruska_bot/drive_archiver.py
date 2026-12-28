@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import io
 import re
 import unicodedata
@@ -86,6 +87,7 @@ class DriveArchiver:
     """Manages Veruska's 10-category archival tree in Google Drive."""
 
     FOLDER_MIME = "application/vnd.google-apps.folder"
+    SHEET_MIME = "application/vnd.google-apps.spreadsheet"
 
     def __init__(
         self,
@@ -173,3 +175,64 @@ class DriveArchiver:
             )
 
         return await asyncio.to_thread(_download)
+
+    async def sync_finance_sheet(
+        self,
+        rows: list[dict[str, Any]],
+        existing_file_id: str | None = None,
+        sheet_name: str = "Control_Facturas_Veruska",
+    ) -> tuple[str, str]:
+        """Create or update a native Google Sheet in Drive root using only drive.file scope."""
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["Fecha", "Organismo", "Concepto", "Categoría", "Importe", "Moneda", "Fecha límite", "Estado", "IBAN / Ref"])
+        status_labels = {
+            "pending": "Pendiente",
+            "snoozed": "Aplazado",
+            "done": "Pagado / Hecho",
+            "handled_by_karim": "Gestionado por Karim",
+        }
+        for r in rows:
+            writer.writerow(
+                [
+                    r.get("doc_date") or "",
+                    r.get("sender_org") or "",
+                    r.get("title_es") or "",
+                    r.get("category") or "",
+                    f"{float(r['amount']):.2f}" if r.get("amount") is not None else "",
+                    r.get("currency") or "EUR",
+                    r.get("due_date") or "",
+                    status_labels.get(str(r.get("status") or ""), str(r.get("status") or "")),
+                    r.get("iban_or_ref") or "",
+                ]
+            )
+        csv_bytes = buf.getvalue().encode("utf-8-sig")
+
+        def _sync() -> tuple[str, str]:
+            media = MediaIoBaseUpload(io.BytesIO(csv_bytes), mimetype="text/csv", resumable=False)
+            if existing_file_id:
+                updated = (
+                    self._client.files()
+                    .update(
+                        fileId=existing_file_id,
+                        media_body=media,
+                        fields="id, webViewLink",
+                    )
+                    .execute()
+                )
+                return str(updated["id"]), str(updated.get("webViewLink") or "")
+
+            root_id = self._find_or_create_folder_sync(self.root_folder_name, None)
+            metadata = {
+                "name": sheet_name,
+                "mimeType": self.SHEET_MIME,
+                "parents": [root_id],
+            }
+            created = (
+                self._client.files()
+                .create(body=metadata, media_body=media, fields="id, webViewLink")
+                .execute()
+            )
+            return str(created["id"]), str(created.get("webViewLink") or "")
+
+        return await asyncio.to_thread(_sync)
