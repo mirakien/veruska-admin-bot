@@ -296,6 +296,8 @@ class TelegramAssistant:
         app.add_handler(CommandHandler(["status", "estado", "statut"], self.cmd_status))
         app.add_handler(CommandHandler(["perfil", "datos"], self.cmd_perfil))
         app.add_handler(CommandHandler(["gastos", "depenses"], self.cmd_gastos))
+        app.add_handler(CommandHandler(["notas", "notes", "boletin"], self.cmd_notas))
+        app.add_handler(CommandHandler(["colegio", "escola", "esemtia", "aythana"], self.cmd_colegio))
         app.add_handler(CommandHandler("scan", self.cmd_scan))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
@@ -471,6 +473,33 @@ class TelegramAssistant:
         if reason == "veruska_handoff" and doc_id is not None:
             await self._send_document_attachment(bot, self.settings.karim_telegram_id, doc_id)
 
+    async def send_karim_school_alert(
+        self,
+        title_es: str,
+        summary_es: str,
+        failing_grades: list[Any],
+        absences: list[Any],
+    ) -> None:
+        if not self._bot_ref or (not failing_grades and not absences):
+            return
+        lines = [f"🎒 <b>Suivi École Aythana (Esemtia)</b>\n\n📄 <b>{html.escape(title_es)}</b>"]
+        if absences:
+            lines.append("\n🚨 <b>Absence(s) signalée(s) :</b>")
+            for ab in absences[:5]:
+                when = f" ({html.escape(str(ab.event_date))})" if ab.event_date else ""
+                lines.append(f"• {html.escape(str(ab.title_es))}{when}")
+        if failing_grades:
+            lines.append("\n⚠️ <b>Note(s) à surveiller :</b>")
+            for g in failing_grades[:8]:
+                cmt = f" — <i>{html.escape(str(g.comment_es))}</i>" if g.comment_es else ""
+                lines.append(f"• <b>{html.escape(str(g.subject))}</b> : {html.escape(str(g.grade_text))}{cmt}")
+        lines.append("\n👉 Commande complète : /notas · /colegio")
+        await self._bot_ref.send_message(
+            chat_id=self.settings.karim_telegram_id,
+            text="\n".join(lines),
+            parse_mode="HTML",
+        )
+
     async def send_veruska_weekly_digest(self, weekly: dict[str, Any]) -> None:
         if not self._bot_ref:
             return
@@ -543,7 +572,7 @@ class TelegramAssistant:
             "• Traduzco todo lo que llega en catalán a español sencillo.\n"
             "• Puedes enviarme una 📸 foto o PDF de cualquier carta en papel.\n"
             "• Puedes enviarme un 🎤 mensaje de voz para preguntarme algo o redactar una respuesta.\n\n"
-            "Comandos rápidos: /pendientes · /gastos · /perfil · /buscar <palabra> · /resumen"
+            "Comandos rápidos: /pendientes · /notas · /colegio · /gastos · /perfil · /buscar <palabra>"
         )
 
     async def cmd_pendientes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -692,6 +721,88 @@ class TelegramAssistant:
             lines.append("\n✨ Aún no hay facturas registradas este mes.")
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
+    @staticmethod
+    def _grade_badge(row: dict[str, Any]) -> str:
+        if row.get("is_below_average"):
+            return "⚠️"
+        num = row.get("grade_numeric")
+        if num is not None and float(num) >= 8.0:
+            return "🌟"
+        txt = str(row.get("grade_text") or "").upper()
+        if any(tok in txt for tok in ("AE", "AN", "EXCEL", "NOTABLE", "SOBRESAL")):
+            return "🌟"
+        return "✅"
+
+    async def cmd_notas(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        rows = await self.db.list_school_grades()
+        if not rows:
+            await update.message.reply_text(
+                "🎓 <b>Notas de Aythana (Esemtia)</b>\n\n"
+                "Todavía no tengo boletines guardados.\n\n"
+                "👉 Envíame una 📸 captura o el PDF del boletín de Esemtia (o activa las notificaciones por email en Esemtia) y guardaré todas las materias aquí automáticamente.",
+                parse_mode="HTML",
+            )
+            return
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows[:30]:
+            term = str(r.get("term") or "Evaluación general").strip() or "Evaluación general"
+            grouped.setdefault(term, []).append(r)
+
+        lines = ["🎓 <b>Notas de Aythana (Esemtia)</b>"]
+        for term, items in grouped.items():
+            lines.append(f"\n📘 <b>{html.escape(term)}</b>")
+            for r in items:
+                badge = self._grade_badge(r)
+                subj = html.escape(str(r["subject"]))
+                grade = html.escape(str(r["grade_text"]))
+                lines.append(f"{badge} <b>{subj}</b>: {grade}")
+                if r.get("comment_es"):
+                    lines.append(f"   💬 <i>{html.escape(str(r['comment_es']))}</i>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+    async def cmd_colegio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        today_iso = datetime.now(ZoneInfo(self.settings.timezone)).date().isoformat()
+        upcoming = await self.db.list_upcoming_school_events(today_iso, limit=8)
+        absences = await self.db.list_recent_school_events(event_types=("absence",), limit=5)
+        messages = await self.db.list_recent_school_events(event_types=("message",), limit=5)
+
+        if not upcoming and not absences and not messages:
+            await update.message.reply_text(
+                "🎒 <b>Escuela de Aythana (Esemtia)</b>\n\n"
+                "✨ No hay avisos, exámenes ni ausencias recientes.\n\n"
+                "💡 <i>Consejo:</i> activa los avisos por email en Esemtia (o añade el enlace iCal en Home Assistant) y también puedes enviarme capturas o PDFs de Esemtia aquí.",
+                parse_mode="HTML",
+            )
+            return
+
+        type_icons = {"exam": "📝", "homework": "📚", "trip": "🚌", "meeting": "📅"}
+        lines = ["🎒 <b>Escuela de Aythana (Esemtia)</b>"]
+        if upcoming:
+            lines.append("\n📅 <b>Próximos exámenes, deberes y salidas:</b>")
+            for ev in upcoming:
+                icon = type_icons.get(str(ev["event_type"]), "📅")
+                d_str = f" — <b>{html.escape(str(ev['event_date']))}</b>" if ev.get("event_date") else ""
+                lines.append(f"{icon} {html.escape(str(ev['title_es']))}{d_str}")
+        if absences:
+            lines.append("\n🚨 <b>Ausencias recientes:</b>")
+            for ab in absences:
+                d_str = f" ({html.escape(str(ab['event_date']))})" if ab.get("event_date") else ""
+                lines.append(f"• {html.escape(str(ab['title_es']))}{d_str}")
+        if messages:
+            lines.append("\n📬 <b>Últimos avisos traducidos:</b>")
+            for m in messages:
+                lines.append(f"• <b>{html.escape(str(m['title_es']))}</b>")
+                if m.get("summary_es"):
+                    lines.append(f"  {html.escape(str(m['summary_es'])[:160])}")
+        lines.append("\n🎓 Ver notas: /notas")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)
         if uid != self.settings.karim_telegram_id or not update.message:
@@ -778,6 +889,8 @@ class TelegramAssistant:
                 calendar_added=result["calendar_added"],
                 price_hike_pct=result.get("price_hike_pct"),
             )
+            if int(result.get("grades_saved") or 0) > 0:
+                card += f"\n\n🎓 <b>{int(result['grades_saved'])} nota(s) de Esemtia guardadas</b> (mira /notas)"
             kb = (
                 build_veruska_task_keyboard(int(result["task_id"]), can_reply=result["can_reply"])
                 if result.get("task_id")
