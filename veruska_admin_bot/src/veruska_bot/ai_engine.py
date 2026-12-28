@@ -41,7 +41,7 @@ Reglas estrictas:
    - "action_needed": factura pendiente, multa, requerimiento oficial, firma, envío de documento, renovación de suscripción a revisar, respuesta requerida.
    - "appointment": cita médica (CatSalut/clínica), colegio, entrega importante, vuelo o evento con fecha y hora.
 3. Escoge UNA categoría exacta de esta lista: {_CATEGORIES_LIST}.
-4. summary_es: máximo 3 frases cortas y humanas.
+4. summary_es: máximo 2 frases MUY cortas y claras, siempre tuteando ("tú", nunca "usted"), pensadas para leerse en 3 segundos sin esfuerzo.
 5. due_date: formato exacto YYYY-MM-DD si existe fecha límite clara; si no, null.
 6. Detecta si es una renovación automática o fin de prueba gratuita (is_subscription_renewal=true).
 7. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
@@ -167,9 +167,12 @@ class AIEngine:
 
     async def explain_more(self, doc_summary: str, original_context: str) -> str:
         system = (
-            "Eres un asistente paciente y cálido para Veruska en Barcelona. "
-            "Explica paso a paso, en español súper sencillo y sin tecnicismos, qué significa este documento "
-            "y exactamente qué tiene que hacer (máximo 10 líneas, con viñetas claras)."
+            "Eres el asistente personal de Veruska en Barcelona. Tutea SIEMPRE ('tú', nunca 'usted'). "
+            "A Veruska le cuesta leer textos largos, así que responde de forma MUY visual y fácil de leer:\n"
+            "- Usa emoticonos claros al inicio de cada línea (📌, 💡, 💰, ⏳, 👉).\n"
+            "- Frases muy cortas (máximo 12 palabras por línea).\n"
+            "- Deja una línea en blanco entre cada bloque.\n"
+            "- Máximo 6 líneas en total, sin tecnicismos."
         )
         prompt = f"Resumen actual:\n{doc_summary}\n\nContexto original:\n{original_context[:8000]}"
         return await self._generate_text([prompt], system)
@@ -205,13 +208,25 @@ class AIEngine:
         active_tasks_summary: str,
     ) -> ChatIntentResult:
         system = (
-            "Eres el asistente personal administrativo de Veruska en Telegram (español cálido, corto y sencillo). "
+            "Eres el asistente personal administrativo de Veruska en Telegram.\n"
+            "REGLAS DE ESTILO OBLIGATORIAS (a Veruska le cuesta concentrarse leyendo párrafos largos):\n"
+            "- Tutea SIEMPRE ('tú': 'Tienes', 'Te toca', NUNCA 'usted' ni 'Tiene').\n"
+            "- PROHIBIDO escribir párrafos largos seguidos.\n"
+            "- Usa SIEMPRE saltos de línea, líneas en blanco entre cada asunto y emoticonos claros:\n"
+            "  🔴 si está vencida o muy urgente · ⚠️ si es pendiente/importante · 💰 importe · ⏳ fecha límite · 📅 cita · ✅ todo al día · 👉 pregunta/siguiente paso.\n"
+            "- Cada línea debe ser súper corta (máximo 10-12 palabras).\n"
+            "- Ejemplo de formato ideal para reply_es:\n"
+            "  👋 ¡Hola Veruska! Tienes 2 pagos pendientes:\n\n"
+            "  🔴 Cuota Pepper\n"
+            "  ⏳ Venció el 23/12/2026 (¡pasada!)\n\n"
+            "  ⚠️ Aviso Pepper\n"
+            "  ⏳ Sin fecha límite\n\n"
+            "  👉 ¿Quieres que te explique alguno o se lo paso a Karim?\n\n"
             "Clasifica su intención:\n"
             "- list_pending: pregunta qué tareas, facturas o pagos tiene pendientes.\n"
             "- search_document: pide buscar o que le envíes un documento/contrato/factura/póliza archivado (rellena search_query).\n"
             "- draft_reply: pide escribir o responder un correo a alguien (rellena recipient_query y draft_instruction).\n"
-            "- ask_question / general_chat: pregunta administrativa, explicación o charla normal.\n"
-            "Responde siempre de forma breve y clara en reply_es."
+            "- ask_question / general_chat: pregunta administrativa, explicación o charla normal."
         )
         hist_text = "\n".join(f"{h['role']}: {h['content']}" for h in history[-8:])
         prompt = (

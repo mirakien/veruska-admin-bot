@@ -167,3 +167,37 @@ async def test_reply_send_requires_explicit_send_button_tap(tmp_path: Path):
         assert draft["status"] == "sent"
     finally:
         await db.close()
+
+
+async def test_pendientes_uses_spaced_visual_emoji_layout_and_overdue_badge(tmp_path: Path):
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        await db.create_task(
+            None,
+            "Cuota Pepper",
+            "Pagar cuota",
+            "06_Facturas_y_Pagos",
+            "high",
+            125.5,
+            "EUR",
+            "2026-12-23",
+        )
+        settings = MagicMock(
+            veruska_telegram_id=111,
+            karim_telegram_id=222,
+            timezone="Europe/Madrid",
+            is_authorized_user=lambda cid: cid in (111, 222),
+        )
+        assistant = TelegramAssistant(settings, db, MagicMock(), MagicMock(), MagicMock(), None, MagicMock())
+        update = MagicMock()
+        update.effective_user.id = 111
+        update.message.reply_text = AsyncMock()
+        await assistant.cmd_pendientes(update, MagicMock())
+        sent_text = update.message.reply_text.call_args.args[0]
+        assert "🔴" in sent_text
+        assert "💰" in sent_text
+        assert "⏳" in sent_text
+        assert "\n\n" in sent_text
+    finally:
+        await db.close()

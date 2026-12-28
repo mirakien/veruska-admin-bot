@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -113,29 +113,70 @@ def format_veruska_card(
 
     lines: list[str] = []
     if rescued_from_trash:
-        lines.append("♻️ Vi que borraste este correo, pero parece importante, así que lo guardé por si acaso.\n")
+        lines.append("♻️ Vi que borraste este correo, pero parece importante y lo guardé por si acaso.\n")
 
-    icon = "📅" if triage.classification == "appointment" else ("🔔" if triage.is_subscription_renewal else "📄")
-    lines.append(f"{icon} {triage.title_es} — {triage.sender_org}")
+    if triage.urgency == "critical":
+        icon = "🚨"
+    elif triage.urgency == "high":
+        icon = "⚠️"
+    elif triage.classification == "appointment":
+        icon = "📅"
+    elif triage.is_subscription_renewal:
+        icon = "🔔"
+    else:
+        icon = "📄"
+
+    lines.append(f"{icon} {triage.title_es}")
+    lines.append(f"🏢 {triage.sender_org}")
+    lines.append("")
     lines.append(f"💬 {triage.summary_es}")
     if triage.action_es:
-        lines.append(f"👉 Qué hacer: {triage.action_es}")
+        lines.append(f"👉 {triage.action_es}")
 
-    meta: list[str] = []
+    details: list[str] = []
     if triage.amount is not None:
-        meta.append(f"💰 {triage.amount:.2f} {triage.currency or 'EUR'}")
+        details.append(f"💰 {triage.amount:.2f} {triage.currency or 'EUR'}")
     if triage.due_date:
-        meta.append(f"⏳ Antes del {triage.due_date}")
-    if meta:
-        lines.append(" · ".join(meta))
+        details.append(f"⏳ Antes del {triage.due_date}")
+    if details:
+        lines.append("")
+        lines.extend(details)
 
     if triage.iban_or_payment_ref:
-        lines.append(f"🏦 Pago / Ref: {triage.iban_or_payment_ref}")
+        lines.append(f"🏦 Ref / IBAN: {triage.iban_or_payment_ref}")
     if calendar_added:
-        lines.append("📆 Añadido a tu Google Calendar con recordatorio.")
+        lines.append("📆 Añadido a tu Google Calendar")
 
-    lines.append(f"📁 Guardado en Drive > {triage.category}")
+    lines.append("")
+    lines.append(f"📁 Guardado en Drive ({triage.category})")
     return "\n".join(lines)
+
+
+def _format_task_block(task: dict[str, Any], today: date) -> str:
+    due_str = task.get("due_date")
+    is_overdue = False
+    if due_str:
+        try:
+            is_overdue = date.fromisoformat(str(due_str)[:10]) < today
+        except ValueError:
+            is_overdue = False
+
+    if is_overdue or task.get("urgency") == "critical":
+        badge = "🔴"
+    elif task.get("urgency") == "high":
+        badge = "⚠️"
+    else:
+        badge = "📄"
+
+    block = [f"{badge} {task['title_es']}"]
+    if task.get("amount") is not None:
+        block.append(f"💰 {task['amount']:.2f} {task.get('currency') or 'EUR'}")
+    if due_str:
+        suffix = " (¡vencida!)" if is_overdue else ""
+        block.append(f"⏳ Fecha límite: {due_str}{suffix}")
+    else:
+        block.append("⏳ Sin fecha límite")
+    return "\n".join(block)
 
 
 class TelegramAssistant:
@@ -175,12 +216,11 @@ class TelegramAssistant:
 
     def register_handlers(self, app: Application) -> None:
         self.bind_bot(app.bot)
-        app.add_handler(CommandHandler("start", self.cmd_help))
-        app.add_handler(CommandHandler("ayuda", self.cmd_help))
-        app.add_handler(CommandHandler("pendientes", self.cmd_pendientes))
+        app.add_handler(CommandHandler(["start", "ayuda"], self.cmd_help))
+        app.add_handler(CommandHandler(["pendientes", "facturas", "tareas"], self.cmd_pendientes))
         app.add_handler(CommandHandler("buscar", self.cmd_buscar))
         app.add_handler(CommandHandler("resumen", self.cmd_resumen))
-        app.add_handler(CommandHandler("status", self.cmd_status))
+        app.add_handler(CommandHandler(["status", "estado", "statut"], self.cmd_status))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
         app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
@@ -304,17 +344,15 @@ class TelegramAssistant:
             return
         active = weekly.get("active_tasks") or []
         archived = int(weekly.get("archived_count") or 0)
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date()
         if active:
-            items = "\n".join(
-                f"• {t['title_es']}" + (f" (antes del {t['due_date']})" if t.get("due_date") else "")
-                for t in active[:10]
-            )
+            items = "\n\n".join(_format_task_block(t, today) for t in active[:10])
         else:
             items = "✨ ¡Todo al día! No tienes nada pendiente."
         text = (
             "🌙 Resumen tranquilo del domingo\n\n"
-            f"📁 Documentos guardados en tu Drive esta semana: {archived}\n\n"
-            f"📌 Pendientes:\n{items}"
+            f"📁 Guardados en tu Drive esta semana: {archived}\n\n"
+            f"📌 Tus pendientes:\n\n{items}"
         )
         await self._bot_ref.send_message(chat_id=self.settings.veruska_telegram_id, text=text)
 
@@ -382,14 +420,12 @@ class TelegramAssistant:
             return
         tasks = await self.db.list_active_tasks()
         if not tasks:
-            await update.message.reply_text("✨ ¡No tienes nada pendiente! Todo está al día.")
+            await update.message.reply_text("✨ ¡Todo al día! No tienes nada pendiente.")
             return
-        lines = ["📌 Tus asuntos pendientes:\n"]
-        for t in tasks[:15]:
-            due = f" (antes del {t['due_date']})" if t.get("due_date") else ""
-            amt = f" · {t['amount']:.2f} {t.get('currency') or 'EUR'}" if t.get("amount") is not None else ""
-            lines.append(f"• {t['title_es']}{amt}{due}")
-        await update.message.reply_text("\n".join(lines))
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date()
+        blocks = [_format_task_block(t, today) for t in tasks[:15]]
+        header = f"📌 Tienes {len(tasks)} asunto(s) pendiente(s):"
+        await update.message.reply_text(f"{header}\n\n" + "\n\n".join(blocks))
 
     async def cmd_buscar(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)
@@ -521,10 +557,17 @@ class TelegramAssistant:
 
         # 3. General conversational intent via Gemini
         active = await self.db.list_active_tasks()
-        tasks_summary = (
-            "\n".join(f"- {t['title_es']} (vence: {t.get('due_date') or 'sin fecha'})" for t in active[:10])
-            or "Ninguna tarea pendiente."
-        )
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date()
+        if active:
+            task_lines = []
+            for t in active[:12]:
+                due = t.get("due_date") or "sin fecha"
+                overdue = " [VENCIDA]" if t.get("due_date") and str(t["due_date"])[:10] < today.isoformat() else ""
+                amt = f" | {t['amount']:.2f} {t.get('currency') or 'EUR'}" if t.get("amount") is not None else ""
+                task_lines.append(f"- {t['title_es']} (urgencia: {t['urgency']}{amt} | vence: {due}{overdue})")
+            tasks_summary = f"Hoy es {today.isoformat()}.\n" + "\n".join(task_lines)
+        else:
+            tasks_summary = f"Hoy es {today.isoformat()}. Ninguna tarea pendiente."
         history = await self.db.get_conversation(uid, limit=12)
         try:
             intent_res = await self.ai.understand_chat_or_voice(text, voice_bytes, history, tasks_summary)

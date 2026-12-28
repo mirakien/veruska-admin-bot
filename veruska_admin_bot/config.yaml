@@ -1,5 +1,5 @@
 name: "Assistant Admin Veruska"
-version: "0.1.2"
+version: "0.1.3"
 slug: "veruska_admin_bot"
 description: "Assistant personnel administratif Telegram pour Veruska (Barcelone) avec traduction catalan/espagnol, archivage Google Drive, filet anti-suppression Gmail et escalade discrète vers Karim."
 arch:
