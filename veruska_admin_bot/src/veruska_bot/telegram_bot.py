@@ -5,6 +5,7 @@ import html
 import inspect
 import io
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -29,6 +30,19 @@ from veruska_bot.ha_bridge import HomeAssistantBridge
 from veruska_bot.models import TriageResult
 
 logger = logging.getLogger(__name__)
+
+_SCHOOL_RE = re.compile(
+    r"(?<!\w)(?:escola|escuela|colegio|col·legi|aythana|ampa|afa|menjador|maestra|tutora)(?!\w)",
+    re.IGNORECASE,
+)
+_CATALAN_INST_RE = re.compile(
+    r"(?<!\w)(?:ajuntament|generalitat|gencat|catalunya|pagament)(?!\w)",
+    re.IGNORECASE,
+)
+_ATTACH_HINT_RE = re.compile(
+    r"(?<!\w)(?:nie|tie|pasaporte|padr[oó]n|empadronamiento|catsalut|tsi|seguro|n[oó]mina|factura|contrato)(?!\w)",
+    re.IGNORECASE,
+)
 
 
 def build_veruska_task_keyboard(task_id: int, can_reply: bool = False) -> InlineKeyboardMarkup:
@@ -99,6 +113,17 @@ def build_draft_keyboard(draft_id: int, has_email: bool) -> InlineKeyboardMarkup
     )
 
 
+def build_followup_keyboard(draft_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔁 Relanzar email", callback_data=f"fup_retry:{draft_id}"),
+                InlineKeyboardButton("✅ Ya respondieron", callback_data=f"fup_done:{draft_id}"),
+            ]
+        ]
+    )
+
+
 def build_karim_escalation_keyboard(
     task_id: int, document_id: int | None
 ) -> InlineKeyboardMarkup:
@@ -118,6 +143,7 @@ def format_veruska_card(
     rescued_from_trash: bool = False,
     calendar_added: bool = False,
     is_phishing: bool = False,
+    price_hike_pct: int | None = None,
 ) -> str:
     esc = html.escape
     if is_phishing:
@@ -154,6 +180,8 @@ def format_veruska_card(
     details: list[str] = []
     if triage.amount is not None:
         details.append(f"💰 <b>{triage.amount:.2f} {esc(triage.currency or 'EUR')}</b>")
+    if price_hike_pct is not None:
+        details.append(f"📈 <b>¡Ojo! Subió un +{price_hike_pct}% respecto a tu recibo anterior</b>")
     if triage.due_date:
         details.append(f"⏳ Antes del <b>{esc(triage.due_date)}</b>")
     if triage.expiry_date:
@@ -262,6 +290,8 @@ class TelegramAssistant:
         app.add_handler(CommandHandler("buscar", self.cmd_buscar))
         app.add_handler(CommandHandler("resumen", self.cmd_resumen))
         app.add_handler(CommandHandler(["status", "estado", "statut"], self.cmd_status))
+        app.add_handler(CommandHandler(["perfil", "datos"], self.cmd_perfil))
+        app.add_handler(CommandHandler(["gastos", "depenses"], self.cmd_gastos))
         app.add_handler(CommandHandler("scan", self.cmd_scan))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
@@ -279,6 +309,7 @@ class TelegramAssistant:
         can_reply: bool = False,
         is_phishing: bool = False,
         calendar_added: bool = False,
+        price_hike_pct: int | None = None,
     ) -> None:
         if not self._bot_ref:
             return
@@ -287,6 +318,7 @@ class TelegramAssistant:
             rescued_from_trash=rescued_from_trash,
             calendar_added=calendar_added,
             is_phishing=is_phishing,
+            price_hike_pct=price_hike_pct,
         )
         if is_phishing:
             kb = build_phishing_keyboard("0")
@@ -334,6 +366,24 @@ class TelegramAssistant:
             chat_id=self.settings.veruska_telegram_id,
             text=text,
             parse_mode="HTML",
+        )
+
+    async def send_veruska_email_followup(self, draft: dict[str, Any]) -> None:
+        if not self._bot_ref:
+            return
+        to_email = html.escape(str(draft.get("to_email") or ""))
+        subject = html.escape(str(draft.get("subject") or ""))
+        text = (
+            "📬 <b>¿Te han contestado?</b>\n\n"
+            f"Hace 5 días laborables escribiste a <code>{to_email}</code>\n"
+            f"📌 <b>{subject}</b>\n\n"
+            "👉 Aún no ha llegado respuesta. ¿Quieres que les envíe un recordatorio educado?"
+        )
+        await self._bot_ref.send_message(
+            chat_id=self.settings.veruska_telegram_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=build_followup_keyboard(int(draft["id"])),
         )
 
     async def send_veruska_reminder(self, task: dict[str, Any], stage: str) -> None:
@@ -489,7 +539,7 @@ class TelegramAssistant:
             "• Traduzco todo lo que llega en catalán a español sencillo.\n"
             "• Puedes enviarme una 📸 foto o PDF de cualquier carta en papel.\n"
             "• Puedes enviarme un 🎤 mensaje de voz para preguntarme algo o redactar una respuesta.\n\n"
-            "Comandos rápidos: /pendientes · /buscar <palabra> · /resumen"
+            "Comandos rápidos: /pendientes · /gastos · /perfil · /buscar <palabra> · /resumen"
         )
 
     async def cmd_pendientes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -552,6 +602,91 @@ class TelegramAssistant:
             f"• Tâches actives : {len(tasks)} (dont {urgent_cnt} urgente(s))\n"
             f"• Rattrapage historique : /scan 30 (ou jusqu'à /scan 90)"
         )
+
+    async def cmd_perfil(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        from veruska_bot.models import PROFILE_FIELDS
+
+        args = list(context.args or [])
+        if len(args) >= 2 and args[0].lower() in ("borrar", "eliminar", "delete"):
+            key = args[1].strip().lower()
+            deleted = await self.db.delete_profile_field(key)
+            if deleted:
+                await update.message.reply_text(f"🗑️ Dato <code>{html.escape(key)}</code> borrado de tu perfil local.", parse_mode="HTML")
+            else:
+                await update.message.reply_text(f"No encontré el dato «{key}» en tu perfil.")
+            return
+
+        if len(args) >= 2:
+            key = args[0].strip().lower()
+            val = " ".join(args[1:]).strip()
+            if key not in PROFILE_FIELDS:
+                valid = ", ".join(sorted(PROFILE_FIELDS.keys()))
+                await update.message.reply_text(
+                    f"Campo no reconocido: <code>{html.escape(key)}</code>\n\n"
+                    f"Campos válidos: <code>{valid}</code>",
+                    parse_mode="HTML",
+                )
+                return
+            await self.db.set_profile_field(key, val, overwrite=True)
+            label = PROFILE_FIELDS[key]
+            await update.message.reply_text(
+                f"✅ <b>{html.escape(label)}</b> guardado (solo en tu casa):\n<code>{html.escape(val)}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        prof = await self.db.get_profile()
+        if not prof:
+            await update.message.reply_text(
+                "🪪 <b>Tu perfil local está vacío</b>\n\n"
+                "Envíame una 📸 foto de tu NIE, padrón o tarjeta CatSalut y lo guardaré solo en tu casa.\n\n"
+                "También puedes añadirlo así:\n"
+                "<code>/perfil nie Y1234567X</code>\n"
+                "<code>/perfil phone +34 600 000 000</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        lines = ["🪪 <b>Tus datos guardados</b> <i>(toca para copiar)</i>\n"]
+        for key, label in PROFILE_FIELDS.items():
+            if key in prof:
+                lines.append(f"• <b>{html.escape(label)}</b>: <code>{html.escape(prof[key])}</code>")
+        lines.append("\n✏️ Cambiar: <code>/perfil campo valor</code>\n🗑️ Borrar: <code>/perfil borrar campo</code>")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+    async def cmd_gastos(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        today = datetime.now(ZoneInfo(self.settings.timezone)).date()
+        cur_ym = today.strftime("%Y-%m")
+        prev_first = today.replace(day=1) - timedelta(days=1)
+        prev_ym = prev_first.strftime("%Y-%m")
+
+        cur = await self.db.get_monthly_spending(cur_ym)
+        prev = await self.db.get_monthly_spending(prev_ym)
+        lines = [
+            f"💸 <b>Resumen de gastos ({cur_ym})</b>\n",
+            f"💰 <b>Total este mes:</b> {cur['total_eur']:.2f} EUR",
+            f"📅 Mes anterior ({prev_ym}): {prev['total_eur']:.2f} EUR",
+        ]
+        if cur["by_category"]:
+            lines.append("\n📂 <b>Por categoría:</b>")
+            for cat, amt in cur["by_category"][:6]:
+                pretty_cat = cat.split("_", 1)[1].replace("_", " ") if "_" in cat else cat
+                lines.append(f"• {html.escape(pretty_cat)}: <b>{amt:.2f} EUR</b>")
+        if cur["items"]:
+            lines.append("\n🧾 <b>Principales recibos:</b>")
+            for item in cur["items"][:5]:
+                lines.append(
+                    f"• {html.escape(str(item['sender_org']))} — {float(item['amount']):.2f} EUR"
+                )
+        else:
+            lines.append("\n✨ Aún no hay facturas registradas este mes.")
+        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)
@@ -634,7 +769,11 @@ class TelegramAssistant:
                 now=now,
             )
             triage: TriageResult = result["triage"]
-            card = format_veruska_card(triage, calendar_added=result["calendar_added"])
+            card = format_veruska_card(
+                triage,
+                calendar_added=result["calendar_added"],
+                price_hike_pct=result.get("price_hike_pct"),
+            )
             kb = (
                 build_veruska_task_keyboard(int(result["task_id"]), can_reply=result["can_reply"])
                 if result.get("task_id")
@@ -697,8 +836,16 @@ class TelegramAssistant:
         else:
             tasks_summary = f"Hoy es {today.isoformat()}. Ninguna tarea pendiente."
         history = await self.db.get_conversation(uid, limit=12)
+        prof = await self.db.get_profile()
+        from veruska_bot.models import PROFILE_FIELDS
+
+        profile_summary = "\n".join(
+            f"- {PROFILE_FIELDS.get(k, k)}: {v}" for k, v in prof.items()
+        )
         try:
-            intent_res = await self.ai.understand_chat_or_voice(text, voice_bytes, history, tasks_summary)
+            intent_res = await self.ai.understand_chat_or_voice(
+                text, voice_bytes, history, tasks_summary, profile_summary=profile_summary
+            )
         except AIAnalysisError:
             await message.reply_text("Perdona, no te entendí bien. ¿Me lo puedes repetir?")
             return
@@ -711,7 +858,13 @@ class TelegramAssistant:
             return
 
         if intent_res.intent == "draft_reply":
-            await self._start_ad_hoc_draft(message, intent_res.recipient_query or "", intent_res.draft_instruction or text or "", voice_bytes)
+            await self._start_ad_hoc_draft(
+                message,
+                intent_res.recipient_query or "",
+                intent_res.draft_instruction or text or "",
+                voice_bytes,
+                attachment_queries=list(intent_res.attachment_queries or []),
+            )
             return
 
         await message.reply_text(intent_res.reply_es)
@@ -740,14 +893,24 @@ class TelegramAssistant:
         task = await self.db.get_task(task_id)
         doc = await self.db.get_document(int(task["document_id"])) if task and task.get("document_id") else None
         context_text = f"{task['title_es']}\n{task['description_es']}\n{doc['searchable_text'] if doc else ''}" if task else ""
-        # Prefer persisted detected_language on the document; fallback to Catalan keywords only
-        recipient_lang = (doc.get("detected_language") if doc else None) or (
-            "ca"
-            if any(w in context_text.lower() for w in ("ajuntament", "generalitat", "gencat", "catalunya", "pagament"))
-            else "es"
+        is_catalan_doc = (
+            (doc is not None and doc.get("detected_language") == "ca")
+            or (doc is not None and doc.get("category") == "07_Escuela_Aythana")
+            or (task is not None and task.get("category") == "07_Escuela_Aythana")
+            or bool(_SCHOOL_RE.search(context_text))
+            or bool(_CATALAN_INST_RE.search(context_text))
         )
+        recipient_lang = "ca" if is_catalan_doc else "es"
+        prof = await self.db.get_profile()
+        # Extract attachment hints if Veruska explicitly says "adjunta / envía mi NIE / padrón..."
+        att_queries: list[str] = []
+        if user_intent and re.search(r"(?<!\w)(?:adjunt\w*|env[ií]\w*\s+mi)(?!\w)", user_intent, re.IGNORECASE):
+            att_queries = list(dict.fromkeys(_ATTACH_HINT_RE.findall(user_intent)))
+        att_doc_ids, att_titles, missing_atts = await self._resolve_attachment_queries(att_queries)
         try:
-            draft_res = await self.ai.compose_formal_reply(user_intent, context_text, recipient_lang, voice_bytes)
+            draft_res = await self.ai.compose_formal_reply(
+                user_intent, context_text, recipient_lang, voice_bytes, profile_context=prof
+            )
         except AIAnalysisError:
             await message.reply_text("No pude redactar el borrador. Dime en una frase qué quieres responder.")
             return
@@ -761,11 +924,85 @@ class TelegramAssistant:
             target_language=draft_res.target_language,
             body_formal=draft_res.body_formal,
             summary_es=draft_res.summary_es,
+            attachment_doc_ids=att_doc_ids,
         )
-        await self._send_draft_preview(message, draft_id, to_email, draft_res.subject, draft_res.body_formal, draft_res.summary_es)
+        await self._send_draft_preview(
+            message,
+            draft_id,
+            to_email,
+            draft_res.subject,
+            draft_res.body_formal,
+            draft_res.summary_es,
+            attachment_titles=att_titles,
+            missing_attachments=missing_atts,
+        )
+
+    async def _resolve_attachment_queries(
+        self, queries: list[str]
+    ) -> tuple[list[int], list[str], list[str]]:
+        doc_ids: list[int] = []
+        found_titles: list[str] = []
+        missing: list[str] = []
+        for q in queries:
+            clean = q.strip()
+            if not clean:
+                continue
+            if len(doc_ids) >= 3:
+                missing.append(f"{clean} (límite 3 adjuntos)")
+                continue
+            hits = await self.db.search_documents(clean, limit=1)
+            if hits and hits[0].get("drive_file_id"):
+                did = int(hits[0]["id"])
+                if did not in doc_ids:
+                    doc_ids.append(did)
+                    found_titles.append(str(hits[0]["title"]))
+            else:
+                missing.append(clean)
+        return doc_ids, found_titles, missing
+
+    async def _download_draft_attachments(self, draft: dict[str, Any]) -> tuple[list[Any], list[str]]:
+        import json as _json
+
+        from veruska_bot.models import Attachment
+
+        raw_ids = draft.get("attachment_doc_ids") or "[]"
+        try:
+            doc_ids = _json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids)
+        except (ValueError, TypeError):
+            return [], []
+        if not doc_ids:
+            return [], []
+        if self.drive is None:
+            return [], ["Drive no disponible"]
+
+        attachments: list[Attachment] = []
+        failed: list[str] = []
+        total_bytes = 0
+        for did in doc_ids[:3]:
+            doc = await self.db.get_document(int(did))
+            if not doc or not doc.get("drive_file_id"):
+                failed.append(f"documento #{did}")
+                continue
+            title = str(doc.get("title") or f"documento #{did}")
+            try:
+                content, fname, mime = await self.drive.download_bytes(str(doc["drive_file_id"]))
+                if total_bytes + len(content) > 10 * 1024 * 1024:
+                    failed.append(f"{title} (>10 MB)")
+                    continue
+                total_bytes += len(content)
+                attachments.append(Attachment(filename=fname, mime_type=mime, data=content))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed downloading Drive attachment doc %s: %s", did, exc)
+                failed.append(title)
+        return attachments, failed
 
     async def _start_ad_hoc_draft(
-        self, message: Any, recipient_query: str, instruction: str, voice_bytes: bytes | None
+        self,
+        message: Any,
+        recipient_query: str,
+        instruction: str,
+        voice_bytes: bytes | None,
+        attachment_queries: list[str] | None = None,
     ) -> None:
         to_email = await self.db.find_known_sender_email(recipient_query) if recipient_query else None
         if not to_email and self.gmail and recipient_query:
@@ -773,9 +1010,25 @@ class TelegramAssistant:
                 to_email = await self.gmail.search_sender_by_query(recipient_query)
             except Exception:  # noqa: BLE001
                 to_email = None
-        recipient_lang = "ca" if any(w in recipient_query.lower() for w in ("ajuntament", "generalitat", "escola", "gencat")) else "es"
+        target_for_school = recipient_query.strip() or instruction.strip()
+        is_school = bool(_SCHOOL_RE.search(target_for_school))
+        prof = await self.db.get_profile()
+        if not to_email and is_school and recipient_query.strip() and prof.get("school_email"):
+            to_email = prof["school_email"]
+        recipient_lang = (
+            "ca"
+            if is_school or bool(_CATALAN_INST_RE.search(recipient_query))
+            else "es"
+        )
+        att_doc_ids, att_titles, missing_atts = await self._resolve_attachment_queries(attachment_queries or [])
         try:
-            draft_res = await self.ai.compose_formal_reply(instruction, f"Destinatario: {recipient_query}", recipient_lang, voice_bytes)
+            draft_res = await self.ai.compose_formal_reply(
+                instruction,
+                f"Destinatario: {recipient_query}",
+                recipient_lang,
+                voice_bytes,
+                profile_context=prof,
+            )
         except AIAnalysisError:
             await message.reply_text("No pude redactar el borrador ahora mismo. Inténtalo de nuevo en un momento.")
             return
@@ -787,29 +1040,57 @@ class TelegramAssistant:
             target_language=draft_res.target_language,
             body_formal=draft_res.body_formal,
             summary_es=draft_res.summary_es,
+            attachment_doc_ids=att_doc_ids,
         )
-        await self._send_draft_preview(message, draft_id, to_email, draft_res.subject, draft_res.body_formal, draft_res.summary_es)
+        await self._send_draft_preview(
+            message,
+            draft_id,
+            to_email,
+            draft_res.subject,
+            draft_res.body_formal,
+            draft_res.summary_es,
+            attachment_titles=att_titles,
+            missing_attachments=missing_atts,
+        )
 
     async def _revise_and_show_draft(
         self, message: Any, draft_id: int, change_request: str, voice_bytes: bytes | None
     ) -> None:
+        import json as _json
+
         existing = await self.db.get_draft_reply(draft_id)
         if not existing:
             await message.reply_text("No encontré ese borrador.")
             return
+        prof = await self.db.get_profile()
         try:
             draft_res = await self.ai.compose_formal_reply(
                 change_request,
                 f"Borrador anterior:\nAsunto: {existing['subject']}\n{existing['body_formal']}",
                 existing["target_language"],
                 voice_bytes,
+                profile_context=prof,
             )
         except AIAnalysisError:
             await message.reply_text("No pude actualizar el borrador ahora mismo. Inténtalo otra vez.")
             return
         await self.db.update_draft_body(draft_id, draft_res.body_formal, draft_res.summary_es)
+        att_titles: list[str] = []
+        try:
+            for did in _json.loads(existing.get("attachment_doc_ids") or "[]"):
+                d = await self.db.get_document(int(did))
+                if d:
+                    att_titles.append(str(d["title"]))
+        except (ValueError, TypeError):
+            pass
         await self._send_draft_preview(
-            message, draft_id, existing.get("to_email"), existing["subject"], draft_res.body_formal, draft_res.summary_es
+            message,
+            draft_id,
+            existing.get("to_email"),
+            existing["subject"],
+            draft_res.body_formal,
+            draft_res.summary_es,
+            attachment_titles=att_titles,
         )
 
     async def _send_draft_preview(
@@ -820,6 +1101,8 @@ class TelegramAssistant:
         subject: str,
         body_formal: str,
         summary_es: str,
+        attachment_titles: list[str] | None = None,
+        missing_attachments: list[str] | None = None,
     ) -> None:
         from veruska_bot.gmail_service import format_email_parts
 
@@ -835,8 +1118,15 @@ class TelegramAssistant:
                 "📝 <b>Texto listo para copiar y pegar</b>\n"
                 "<i>(No hay correo al que responder directamente, puedes pegarlo en la web o WhatsApp)</i>"
             )
+        att_lines = ""
+        if attachment_titles:
+            joined = ", ".join(html.escape(t) for t in attachment_titles)
+            att_lines += f"\n📎 <b>Adjuntos de Drive:</b> {joined}"
+        if missing_attachments:
+            miss = ", ".join(html.escape(m) for m in missing_attachments)
+            att_lines += f"\n⚠️ <i>No encontrado en Drive: {miss}</i>"
         text = (
-            f"{header}\n\n"
+            f"{header}{att_lines}\n\n"
             f"💬 <b>Resumen:</b> {html.escape(summary_es)}\n\n"
             f"<blockquote>{html.escape(clean_body)}</blockquote>"
         )
@@ -1004,28 +1294,147 @@ class TelegramAssistant:
                 await query.answer("No hay correo electrónico configurado.")
                 return
             if action == "send":
-                await self.gmail.send_email(
-                    to_email=str(draft["to_email"]),
-                    subject=str(draft["subject"]),
-                    body=str(draft["body_formal"]),
-                    thread_id=draft.get("gmail_thread_id"),
-                    reply_to_message_id=draft.get("gmail_message_id"),
-                )
-                await self.db.update_draft_status(did, "sent")
+                attachments, failed_atts = await self._download_draft_attachments(draft)
+                if failed_atts:
+                    await query.answer("Error con los adjuntos ⚠️")
+                    await context.bot.send_message(
+                        chat_id=uid,
+                        text=(
+                            "⚠️ No envié el correo porque no pude adjuntar: "
+                            + ", ".join(failed_atts)
+                            + ". Inténtalo de nuevo o edita el borrador."
+                        ),
+                    )
+                    return
+                try:
+                    detailed_fn = getattr(self.gmail, "send_email_detailed", None)
+                    if inspect.iscoroutinefunction(detailed_fn):
+                        sent_msg_id, sent_thread_id = await detailed_fn(
+                            to_email=str(draft["to_email"]),
+                            subject=str(draft["subject"]),
+                            body=str(draft["body_formal"]),
+                            thread_id=draft.get("gmail_thread_id"),
+                            reply_to_message_id=draft.get("gmail_message_id"),
+                            attachments=attachments or None,
+                        )
+                    else:
+                        sent_msg_id = await self.gmail.send_email(
+                            to_email=str(draft["to_email"]),
+                            subject=str(draft["subject"]),
+                            body=str(draft["body_formal"]),
+                            thread_id=draft.get("gmail_thread_id"),
+                            reply_to_message_id=draft.get("gmail_message_id"),
+                            attachments=attachments or None,
+                        )
+                        sent_thread_id = draft.get("gmail_thread_id")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed sending Gmail draft %s: %s", did, exc)
+                    await query.answer("No pude enviar el email ahora mismo 😅")
+                    return
+                now_iso = datetime.now(ZoneInfo(self.settings.timezone)).isoformat()
+                await self.db.mark_draft_sent(did, str(sent_msg_id), sent_thread_id or None, now_iso)
                 await query.answer("¡Email enviado! 📤")
-                await query.edit_message_text(f"✅ Email enviado a {draft['to_email']}.")
+                att_note = f" (con {len(attachments)} adjunto(s) 📎)" if attachments else ""
+                await query.edit_message_text(f"✅ Email enviado a {draft['to_email']}{att_note}.")
                 return
             if action == "draft":
-                await self.gmail.create_draft(
-                    to_email=str(draft["to_email"]),
-                    subject=str(draft["subject"]),
-                    body=str(draft["body_formal"]),
-                    thread_id=draft.get("gmail_thread_id"),
-                )
+                attachments, failed_atts = await self._download_draft_attachments(draft)
+                if failed_atts:
+                    await query.answer("Error con los adjuntos ⚠️")
+                    await context.bot.send_message(
+                        chat_id=uid,
+                        text=(
+                            "⚠️ No guardé el borrador porque no pude adjuntar: "
+                            + ", ".join(failed_atts)
+                            + "."
+                        ),
+                    )
+                    return
+                try:
+                    await self.gmail.create_draft(
+                        to_email=str(draft["to_email"]),
+                        subject=str(draft["subject"]),
+                        body=str(draft["body_formal"]),
+                        thread_id=draft.get("gmail_thread_id"),
+                        attachments=attachments or None,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed saving Gmail draft %s: %s", did, exc)
+                    await query.answer("No pude guardar el borrador ahora mismo 😅")
+                    return
                 await self.db.update_draft_status(did, "saved_draft")
                 await query.answer("Guardado en borradores de Gmail 📝")
-                await query.edit_message_text(f"📝 Borrador guardado en Gmail para {draft['to_email']}.")
+                att_note = f" (con {len(attachments)} adjunto(s) 📎)" if attachments else ""
+                await query.edit_message_text(f"📝 Borrador guardado en Gmail para {draft['to_email']}{att_note}.")
                 return
+
+        if action == "fup_done":
+            did = int(target)
+            await self.db.update_draft_followup_status(did, "dismissed")
+            await query.answer("Perfecto, seguimiento cerrado ✅")
+            await self._dismiss_message(query, "✅ <b>Seguimiento cerrado</b>")
+            return
+
+        if action == "fup_retry":
+            did = int(target)
+            orig = await self.db.get_draft_reply(did)
+            if not orig:
+                await query.answer("No encontré ese correo.")
+                return
+            if orig.get("followup_status") not in ("reminded", "watching"):
+                await query.answer("Este seguimiento ya fue gestionado 👍")
+                return
+            await query.answer("Preparando recordatorio educado ✍️")
+            prof = await self.db.get_profile()
+            try:
+                draft_res = await self.ai.compose_formal_reply(
+                    "Escribe un breve y educado recordatorio preguntando si han podido revisar mi correo anterior.",
+                    f"Correo anterior enviado a {orig.get('to_email')}:\nAsunto: {orig['subject']}\n{orig['body_formal']}",
+                    str(orig.get("target_language") or "es"),
+                    profile_context=prof,
+                )
+            except AIAnalysisError:
+                await context.bot.send_message(
+                    chat_id=uid, text="😅 No pude preparar el recordatorio ahora mismo. Inténtalo en un momento."
+                )
+                return
+            thread_id = orig.get("sent_thread_id") or orig.get("gmail_thread_id")
+            new_id = await self.db.create_draft_reply(
+                gmail_thread_id=thread_id,
+                gmail_message_id=orig.get("gmail_message_id"),
+                to_email=orig.get("to_email"),
+                subject=draft_res.subject,
+                target_language=draft_res.target_language,
+                body_formal=draft_res.body_formal,
+                summary_es=draft_res.summary_es,
+            )
+            if query.message is not None:
+                await self._send_draft_preview(
+                    query.message,
+                    new_id,
+                    orig.get("to_email"),
+                    draft_res.subject,
+                    draft_res.body_formal,
+                    draft_res.summary_es,
+                )
+            else:
+                class _BotMsgProxy:
+                    def __init__(self, b: Any, cid: int) -> None:
+                        self._b, self._cid = b, cid
+
+                    async def reply_text(self, text: str, **kw: Any) -> Any:
+                        return await self._b.send_message(chat_id=self._cid, text=text, **kw)
+
+                await self._send_draft_preview(
+                    _BotMsgProxy(context.bot, uid),
+                    new_id,
+                    orig.get("to_email"),
+                    draft_res.subject,
+                    draft_res.body_formal,
+                    draft_res.summary_es,
+                )
+            await self.db.update_draft_followup_status(did, "dismissed")
+            return
 
         if action == "scam_ign":
             await query.answer("Perfecto, ignorado ✅")

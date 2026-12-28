@@ -112,7 +112,12 @@ CREATE TABLE IF NOT EXISTS draft_replies (
     target_language TEXT NOT NULL,
     body_formal TEXT NOT NULL,
     summary_es TEXT NOT NULL,
+    attachment_doc_ids TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending_confirm',
+    sent_at TEXT,
+    sent_thread_id TEXT,
+    sent_message_id TEXT,
+    followup_status TEXT NOT NULL DEFAULT 'none',
     created_at TEXT NOT NULL
 );
 
@@ -127,6 +132,13 @@ CREATE TABLE IF NOT EXISTS conversation_history (
 CREATE TABLE IF NOT EXISTS system_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_profile (
+    field_key TEXT PRIMARY KEY,
+    field_value TEXT NOT NULL,
+    source_doc_id INTEGER,
     updated_at TEXT NOT NULL
 );
 """
@@ -186,6 +198,11 @@ class Database:
             "ALTER TABLE documents ADD COLUMN expiry_reminded_stages TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE tasks ADD COLUMN needs_initial_alert INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'action'",
+            "ALTER TABLE draft_replies ADD COLUMN attachment_doc_ids TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE draft_replies ADD COLUMN sent_at TEXT",
+            "ALTER TABLE draft_replies ADD COLUMN sent_thread_id TEXT",
+            "ALTER TABLE draft_replies ADD COLUMN sent_message_id TEXT",
+            "ALTER TABLE draft_replies ADD COLUMN followup_status TEXT NOT NULL DEFAULT 'none'",
         ):
             try:
                 await self._conn.execute(ddl)
@@ -553,12 +570,13 @@ class Database:
         target_language: str,
         body_formal: str,
         summary_es: str,
+        attachment_doc_ids: list[int] | None = None,
     ) -> int:
         cur = await self.conn.execute(
             """
             INSERT INTO draft_replies
-            (gmail_thread_id, gmail_message_id, to_email, subject, target_language, body_formal, summary_es, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
+            (gmail_thread_id, gmail_message_id, to_email, subject, target_language, body_formal, summary_es, attachment_doc_ids, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
             """,
             (
                 gmail_thread_id,
@@ -568,6 +586,7 @@ class Database:
                 target_language,
                 body_formal,
                 summary_es,
+                json.dumps(list(attachment_doc_ids or [])),
                 _now_iso(),
             ),
         )
@@ -595,6 +614,52 @@ class Database:
         await self.conn.execute(
             "UPDATE draft_replies SET body_formal = ?, summary_es = ? WHERE id = ?",
             (body_formal, summary_es, draft_id),
+        )
+        await self.conn.commit()
+
+    async def mark_draft_sent(
+        self,
+        draft_id: int,
+        sent_message_id: str,
+        sent_thread_id: str | None,
+        sent_at: str,
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE draft_replies
+            SET status = 'sent',
+                sent_message_id = ?,
+                sent_thread_id = COALESCE(NULLIF(?, ''), gmail_thread_id),
+                sent_at = ?,
+                followup_status = CASE
+                    WHEN COALESCE(NULLIF(?, ''), gmail_thread_id) IS NOT NULL
+                         AND COALESCE(NULLIF(?, ''), gmail_thread_id) != ''
+                    THEN 'watching'
+                    ELSE 'none'
+                END
+            WHERE id = ?
+            """,
+            (sent_message_id, sent_thread_id or "", sent_at, sent_thread_id or "", sent_thread_id or "", draft_id),
+        )
+        await self.conn.commit()
+
+    async def list_watching_sent_drafts(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM draft_replies
+            WHERE status = 'sent'
+              AND followup_status = 'watching'
+              AND sent_at IS NOT NULL
+              AND COALESCE(sent_thread_id, gmail_thread_id) IS NOT NULL
+            ORDER BY sent_at ASC
+            """
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def update_draft_followup_status(self, draft_id: int, followup_status: str) -> None:
+        await self.conn.execute(
+            "UPDATE draft_replies SET followup_status = ? WHERE id = ?",
+            (followup_status, draft_id),
         )
         await self.conn.commit()
 
@@ -747,3 +812,117 @@ class Database:
             """
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+    async def set_profile_field(
+        self,
+        key: str,
+        value: str,
+        source_doc_id: int | None = None,
+        overwrite: bool = True,
+    ) -> bool:
+        clean_key = key.strip().lower()
+        clean_val = value.strip()
+        if not clean_key or not clean_val:
+            return False
+        if not overwrite:
+            async with self.conn.execute(
+                "SELECT field_value FROM user_profile WHERE field_key = ?", (clean_key,)
+            ) as cur:
+                existing = await cur.fetchone()
+                if existing and str(existing["field_value"]).strip():
+                    return False
+        await self.conn.execute(
+            """
+            INSERT INTO user_profile (field_key, field_value, source_doc_id, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(field_key) DO UPDATE SET
+                field_value = excluded.field_value,
+                source_doc_id = COALESCE(excluded.source_doc_id, user_profile.source_doc_id),
+                updated_at = excluded.updated_at
+            """,
+            (clean_key, clean_val, source_doc_id, _now_iso()),
+        )
+        await self.conn.commit()
+        return True
+
+    async def delete_profile_field(self, key: str) -> bool:
+        cur = await self.conn.execute(
+            "DELETE FROM user_profile WHERE field_key = ?", (key.strip().lower(),)
+        )
+        await self.conn.commit()
+        return (cur.rowcount or 0) > 0
+
+    async def get_profile(self) -> dict[str, str]:
+        async with self.conn.execute(
+            "SELECT field_key, field_value FROM user_profile ORDER BY field_key ASC"
+        ) as cur:
+            return {str(r["field_key"]): str(r["field_value"]) for r in await cur.fetchall()}
+
+    async def get_previous_org_amount(
+        self,
+        sender_org: str,
+        currency: str,
+        exclude_doc_id: int,
+        category: str | None = None,
+    ) -> float | None:
+        org = (sender_org or "").strip().lower()
+        cur_code = (currency or "EUR").strip().upper()
+        if not org or org == "desconocido":
+            return None
+        if category:
+            sql = """
+                SELECT amount FROM documents
+                WHERE LOWER(sender_org) = ?
+                  AND UPPER(COALESCE(currency, 'EUR')) = ?
+                  AND category = ?
+                  AND id != ?
+                  AND amount IS NOT NULL
+                  AND amount > 0
+                ORDER BY COALESCE(doc_date, substr(created_at, 1, 10)) DESC, id DESC
+                LIMIT 1
+            """
+            params: tuple[Any, ...] = (org, cur_code, category, exclude_doc_id)
+        else:
+            sql = """
+                SELECT amount FROM documents
+                WHERE LOWER(sender_org) = ?
+                  AND UPPER(COALESCE(currency, 'EUR')) = ?
+                  AND id != ?
+                  AND amount IS NOT NULL
+                  AND amount > 0
+                ORDER BY COALESCE(doc_date, substr(created_at, 1, 10)) DESC, id DESC
+                LIMIT 1
+            """
+            params = (org, cur_code, exclude_doc_id)
+        async with self.conn.execute(sql, params) as cur:
+            row = await cur.fetchone()
+            return float(row["amount"]) if row else None
+
+    async def get_monthly_spending(self, year_month: str) -> dict[str, Any]:
+        prefix = f"{year_month[:7]}%"
+        async with self.conn.execute(
+            """
+            SELECT id, title, sender_org, category, amount,
+                   COALESCE(doc_date, substr(created_at, 1, 10)) AS eff_date
+            FROM documents
+            WHERE COALESCE(doc_date, substr(created_at, 1, 10)) LIKE ?
+              AND UPPER(COALESCE(currency, 'EUR')) = 'EUR'
+              AND amount IS NOT NULL
+              AND amount > 0
+            ORDER BY amount DESC, id DESC
+            """,
+            (prefix,),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        total = round(sum(float(r["amount"]) for r in rows), 2)
+        cat_totals: dict[str, float] = {}
+        for r in rows:
+            cat = str(r["category"])
+            cat_totals[cat] = round(cat_totals.get(cat, 0.0) + float(r["amount"]), 2)
+        by_category = sorted(cat_totals.items(), key=lambda kv: kv[1], reverse=True)
+        return {
+            "year_month": year_month[:7],
+            "total_eur": total,
+            "by_category": by_category,
+            "items": rows,
+        }

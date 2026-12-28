@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import logging
 import mimetypes
 from collections.abc import Awaitable, Callable
@@ -24,6 +25,56 @@ from veruska_bot.models import EmailMessage, TriageResult
 from veruska_bot.scheduler import compute_daytime_grace_until, is_within_quiet_daytime
 
 logger = logging.getLogger(__name__)
+
+
+_RECURRING_HIKE_CATEGORIES = frozenset(
+    {
+        "01_Salud_y_Seguros",
+        "04_Banco_y_Finanzas",
+        "05_Vivienda_y_Suministros",
+        "06_Facturas_y_Pagos",
+    }
+)
+
+
+def _parse_email_dt(msg: EmailMessage, tz: ZoneInfo) -> datetime | None:
+    if not msg.received_at:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(msg.received_at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz)
+        return dt.astimezone(tz)
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_email_doc_date(msg: EmailMessage, fallback_iso: str, tz: ZoneInfo) -> str:
+    dt = _parse_email_dt(msg, tz)
+    return dt.date().isoformat() if dt is not None else fallback_iso
+
+
+def _order_oldest_first(msgs: list[EmailMessage], tz: ZoneInfo) -> list[EmailMessage]:
+    """Sort messages with Date headers oldest-first; preserve original order if undated."""
+    if not any(m.received_at for m in msgs):
+        return msgs
+    sentinel = datetime.max.replace(tzinfo=tz)
+    indexed = [( _parse_email_dt(m, tz) or sentinel, idx, m) for idx, m in enumerate(msgs)]
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in indexed]
+
+
+def compute_price_hike_pct(prev_amount: float | None, new_amount: float | None) -> int | None:
+    """Return integer percentage hike when a bill rises by >=20% AND at least 5 EUR/units."""
+    if prev_amount is None or new_amount is None:
+        return None
+    if prev_amount <= 0 or new_amount <= prev_amount:
+        return None
+    delta = round(new_amount - prev_amount, 2)
+    pct = (delta / prev_amount) * 100.0
+    if delta < 5.0 or pct < 20.0:
+        return None
+    return round(pct)
 
 
 class AdminOrchestrator:
@@ -106,7 +157,11 @@ class AdminOrchestrator:
         try:
             active_tasks = await self.db.list_active_tasks()
             if self.ha is not None:
-                await self.ha.publish_dashboard_sensors(active_tasks)
+                ym = datetime.now(ZoneInfo(self.timezone)).strftime("%Y-%m")
+                monthly = await self.db.get_monthly_spending(ym)
+                await self.ha.publish_dashboard_sensors(
+                    active_tasks, monthly_spend_eur=monthly["total_eur"]
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed refreshing HA dashboard sensors: %s", exc)
 
@@ -159,6 +214,49 @@ class AdminOrchestrator:
             task_kind="prep_reminder",
         )
 
+    async def _create_free_trial_cancel_task(
+        self,
+        doc_id: int,
+        triage: TriageResult,
+        local_now: datetime,
+        *,
+        silent: bool = False,
+        needs_initial_alert: bool = False,
+    ) -> int | None:
+        if not triage.is_free_trial or not triage.due_date:
+            return None
+        try:
+            charge_date = date.fromisoformat(triage.due_date[:10])
+        except ValueError:
+            return None
+        cancel_by = max(charge_date - timedelta(days=3), local_now.date())
+        amt_txt = (
+            f" ({triage.amount:.2f} {triage.currency or 'EUR'})"
+            if triage.amount is not None
+            else ""
+        )
+        tid = await self.db.create_task(
+            document_id=doc_id,
+            title_es=f"Cancelar prueba gratuita si no la usas: {triage.sender_org}",
+            description_es=(
+                f"Tu prueba gratuita de {triage.sender_org} termina el {charge_date.isoformat()}{amt_txt}. "
+                "Cancela antes si no quieres que te cobren."
+            ),
+            category=triage.category,
+            urgency="high",
+            amount=triage.amount,
+            currency=triage.currency,
+            due_date=cancel_by.isoformat(),
+            created_at=local_now.isoformat(),
+            needs_initial_alert=needs_initial_alert,
+            task_kind="trial_cancel",
+        )
+        if silent and charge_date < local_now.date():
+            await self.db.mark_reminder_stage_sent(tid, "OVERDUE")
+            await self.db.mark_reminder_stage_sent(tid, "D0")
+            await self.db.mark_task_escalated(tid, local_now.isoformat())
+        return tid
+
     async def poll_gmail_once(
         self,
         now: datetime,
@@ -209,11 +307,12 @@ class AdminOrchestrator:
             skip_ids=known_ids,
         )
 
-        for msg in [*inbox_msgs, *trash_msgs]:
+        for msg in [*_order_oldest_first(inbox_msgs, tz), *_order_oldest_first(trash_msgs, tz)]:
             if await self.db.is_email_processed(msg.message_id):
                 continue
             if await self.db.get_email_fail_count(msg.message_id) >= 3:
                 continue
+            msg_doc_date = _resolve_email_doc_date(msg, doc_date, tz)
 
             try:
                 triage = await self.ai.analyze_email(msg)
@@ -256,7 +355,7 @@ class AdminOrchestrator:
                 continue
 
             # 3. Archive important email (info_archive_only, action_needed, appointment) to Drive
-            drive_fid, drive_link = await self._archive_email_to_drive(msg, triage, doc_date)
+            drive_fid, drive_link = await self._archive_email_to_drive(msg, triage, msg_doc_date)
             contact_email = triage.contact_email or (msg.sender_email if msg.is_replyable else None)
             searchable = " ".join(
                 filter(
@@ -276,7 +375,7 @@ class AdminOrchestrator:
                 category=triage.category,
                 title=triage.title_es,
                 sender_org=triage.sender_org,
-                doc_date=doc_date,
+                doc_date=msg_doc_date,
                 amount=triage.amount,
                 currency=triage.currency,
                 due_date=triage.due_date,
@@ -295,6 +394,9 @@ class AdminOrchestrator:
             stats["archived"] += 1
             if triage.expiry_date:
                 stats["expiries_found"] += 1
+            if not is_trash and triage.extracted_profile is not None:
+                for p_key, p_val in triage.extracted_profile.to_non_empty_dict().items():
+                    await self.db.set_profile_field(p_key, p_val, source_doc_id=doc_id, overwrite=False)
             await self.db.record_processed_email(
                 msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
                 triage.classification, triage.urgency, triage.summary_es, doc_id,
@@ -307,8 +409,12 @@ class AdminOrchestrator:
                 lbl = "AdminBot/Urgente" if triage.urgency in ("high", "critical") else "AdminBot/Archivado"
                 await self.gmail.apply_label(msg.message_id, lbl)
 
-            # info_archive_only: silent until Sunday digest (unless subscription renewal warning)
-            if triage.classification == "info_archive_only" and not triage.is_subscription_renewal:
+            # info_archive_only: silent until Sunday digest (unless subscription renewal or free trial warning)
+            if (
+                triage.classification == "info_archive_only"
+                and not triage.is_subscription_renewal
+                and not triage.is_free_trial
+            ):
                 stats["processed"] += 1
                 continue
 
@@ -337,29 +443,48 @@ class AdminOrchestrator:
                 or is_trash
                 or is_within_quiet_daytime(local_now, self.timezone)
             )
-            task_kind = "appointment" if triage.classification == "appointment" else "action"
-            task_id = await self.db.create_task(
-                document_id=doc_id,
-                title_es=triage.title_es,
-                description_es=triage.action_es or triage.summary_es,
-                category=triage.category,
-                urgency=triage.urgency,
-                amount=triage.amount,
-                currency=triage.currency,
-                due_date=triage.due_date,
-                grace_until=grace_until,
-                ha_todo_uid=ha_uid,
-                calendar_event_id=cal_event_id,
-                created_at=local_now.isoformat(),
-                needs_initial_alert=(not silent) and (not should_notify_now),
-                task_kind=task_kind,
-            )
-            # For historical silent backfill, suppress immediate alert storm for already-overdue old bills
-            if silent and triage.due_date and triage.due_date[:10] < doc_date:
-                await self.db.mark_reminder_stage_sent(task_id, "OVERDUE")
-                await self.db.mark_task_escalated(task_id, local_now.isoformat())
-            stats["tasks_created"] += 1
-            await self._maybe_create_appointment_prep_task(doc_id, triage, local_now)
+            if triage.is_free_trial and triage.due_date:
+                task_id = await self._create_free_trial_cancel_task(
+                    doc_id, triage, local_now, silent=silent, needs_initial_alert=(not silent) and (not should_notify_now)
+                )
+                if task_id is not None:
+                    stats["tasks_created"] += 1
+            else:
+                task_kind = "appointment" if triage.classification == "appointment" else "action"
+                task_id = await self.db.create_task(
+                    document_id=doc_id,
+                    title_es=triage.title_es,
+                    description_es=triage.action_es or triage.summary_es,
+                    category=triage.category,
+                    urgency=triage.urgency,
+                    amount=triage.amount,
+                    currency=triage.currency,
+                    due_date=triage.due_date,
+                    grace_until=grace_until,
+                    ha_todo_uid=ha_uid,
+                    calendar_event_id=cal_event_id,
+                    created_at=local_now.isoformat(),
+                    needs_initial_alert=(not silent) and (not should_notify_now),
+                    task_kind=task_kind,
+                )
+                # For historical silent backfill, suppress immediate alert storm for already-overdue old bills
+                if silent and triage.due_date and triage.due_date[:10] < doc_date:
+                    await self.db.mark_reminder_stage_sent(task_id, "OVERDUE")
+                    await self.db.mark_task_escalated(task_id, local_now.isoformat())
+                stats["tasks_created"] += 1
+                await self._maybe_create_appointment_prep_task(doc_id, triage, local_now)
+
+            price_hike_pct: int | None = None
+            if triage.amount is not None and (
+                triage.category in _RECURRING_HIKE_CATEGORIES or triage.is_subscription_renewal
+            ):
+                prev_amount = await self.db.get_previous_org_amount(
+                    triage.sender_org,
+                    triage.currency or "EUR",
+                    exclude_doc_id=doc_id,
+                    category=triage.category,
+                )
+                price_hike_pct = compute_price_hike_pct(prev_amount, triage.amount)
 
             if should_notify_now:
                 await self.notify_veruska(
@@ -370,6 +495,7 @@ class AdminOrchestrator:
                     can_reply=bool(contact_email),
                     is_phishing=False,
                     calendar_added=bool(cal_event_id),
+                    price_hike_pct=price_hike_pct,
                 )
             stats["processed"] += 1
 
@@ -431,6 +557,21 @@ class AdminOrchestrator:
             contact_email=triage.contact_email,
             expiry_date=triage.expiry_date,
         )
+        if triage.extracted_profile is not None:
+            for p_key, p_val in triage.extracted_profile.to_non_empty_dict().items():
+                await self.db.set_profile_field(p_key, p_val, source_doc_id=doc_id, overwrite=False)
+
+        price_hike_pct: int | None = None
+        if triage.amount is not None and (
+            triage.category in _RECURRING_HIKE_CATEGORIES or triage.is_subscription_renewal
+        ):
+            prev_amount = await self.db.get_previous_org_amount(
+                triage.sender_org,
+                triage.currency or "EUR",
+                exclude_doc_id=doc_id,
+                category=triage.category,
+            )
+            price_hike_pct = compute_price_hike_pct(prev_amount, triage.amount)
 
         cal_event_id: str | None = None
         if self.calendar is not None and triage.calendar_event is not None:
@@ -442,7 +583,10 @@ class AdminOrchestrator:
                 logger.warning("Calendar sync failed for paper doc %s: %s", doc_id, exc)
 
         task_id: int | None = None
-        if triage.classification in ("action_needed", "appointment") or triage.due_date:
+        if triage.is_free_trial and triage.due_date:
+            task_id = await self._create_free_trial_cancel_task(doc_id, triage, local_now)
+            await self.refresh_dashboards()
+        elif triage.classification in ("action_needed", "appointment") or triage.due_date:
             grace_until = self._compute_grace_if_short_notice(triage, local_now)
             ha_uid: str | None = None
             if (
@@ -475,4 +619,5 @@ class AdminOrchestrator:
             "task_id": task_id,
             "calendar_added": bool(cal_event_id),
             "can_reply": bool(triage.contact_email),
+            "price_hike_pct": price_hike_pct,
         }

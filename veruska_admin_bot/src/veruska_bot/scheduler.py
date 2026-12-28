@@ -53,10 +53,53 @@ def compute_daytime_grace_until(
 def _parse_iso(ts: str | None, tz: ZoneInfo) -> datetime | None:
     if not ts:
         return None
-    dt = datetime.fromisoformat(ts)
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=tz)
     return dt.astimezone(tz)
+
+
+def business_days_elapsed(start_dt: datetime, end_dt: datetime) -> int:
+    """Count weekdays (Mon-Fri) strictly after start_dt.date() up to end_dt.date()."""
+    start_d = start_dt.date()
+    end_d = end_dt.date()
+    if end_d <= start_d:
+        return 0
+    count = 0
+    cursor = start_d + timedelta(days=1)
+    while cursor <= end_d:
+        if cursor.weekday() < 5:
+            count += 1
+        cursor += timedelta(days=1)
+    return count
+
+
+def build_privacy_safe_alexa_morning_message(items: list[dict[str, Any]]) -> str:
+    """Build a calm, privacy-safe Spanish Alexa cue (never reads amounts, IBANs, or IDs aloud)."""
+    if not items:
+        return ""
+    has_appt = any(
+        str(t.get("task_kind") or "") in ("appointment", "prep_reminder") for t in items
+    )
+    other_cnt = sum(
+        1 for t in items if str(t.get("task_kind") or "") not in ("appointment", "prep_reminder")
+    )
+    if has_appt and other_cnt > 0:
+        return (
+            "Buenos días Veruska. Hoy tienes una cita importante y asuntos pendientes "
+            "en tu Telegram. ¡Que tengas un buen día!"
+        )
+    if has_appt:
+        return (
+            "Buenos días Veruska. Hoy tienes una cita o recordatorio importante. "
+            "Revisa tu Telegram para ver los papeles que necesitas. ¡Que tengas un buen día!"
+        )
+    n = len(items)
+    noun = "asunto importante" if n == 1 else "asuntos importantes"
+    return f"Buenos días Veruska. Hoy tienes {n} {noun} en tu Telegram. ¡Que tengas un buen día!"
 
 
 class SchedulerEngine:
@@ -72,6 +115,8 @@ class SchedulerEngine:
         send_karim_digest: Callable[..., Awaitable[Any]],
         send_veruska_morning: Callable[..., Awaitable[Any]] | None = None,
         send_veruska_expiry: Callable[..., Awaitable[Any]] | None = None,
+        send_veruska_followup: Callable[..., Awaitable[Any]] | None = None,
+        gmail: Any = None,
         karim_weekly_digest: bool = True,
         enable_morning_brief: bool = True,
         timezone: str = "Europe/Madrid",
@@ -84,6 +129,8 @@ class SchedulerEngine:
         self.send_karim_digest = send_karim_digest
         self.send_veruska_morning = send_veruska_morning
         self.send_veruska_expiry = send_veruska_expiry
+        self.send_veruska_followup = send_veruska_followup
+        self.gmail = gmail
         self.karim_weekly_digest = karim_weekly_digest
         self.enable_morning_brief = enable_morning_brief
         self.timezone = timezone
@@ -146,7 +193,7 @@ class SchedulerEngine:
                             and 10 <= local_now.hour < 20
                         ):
                             sent = await self.ha.send_alexa_alert(
-                                f"Aviso importante para Veruska: hoy vence {task['title_es']}."
+                                "Aviso importante para Veruska. Hoy vence un asunto urgente en tu Telegram."
                             )
                             if sent:
                                 stats["alexa"] += 1
@@ -257,10 +304,18 @@ class SchedulerEngine:
         try:
             await self.send_veruska_morning(items, today_iso)
             await self.db.set_state("last_morning_brief_date", today_iso)
-            return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed sending morning brief: %s", exc)
             return False
+
+        if self.ha is not None:
+            spoken = build_privacy_safe_alexa_morning_message(items)
+            if spoken:
+                try:
+                    await self.ha.send_alexa_alert(spoken)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Best-effort Alexa morning alert failed: %s", exc)
+        return True
 
     async def run_expiry_alerts(self, now: datetime) -> int:
         """Alert Veruska at 60, 30, and 7 days before document/contract/ID expiry."""
@@ -300,6 +355,42 @@ class SchedulerEngine:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed sending expiry alert for doc %s: %s", doc_id, exc)
         return sent_count
+
+    async def run_sent_email_followups(self, now: datetime, business_days: int = 5) -> int:
+        """Remind Veruska once if a formal email sent by the bot has no reply after 5 business days."""
+        if self.send_veruska_followup is None or self.gmail is None:
+            return 0
+        tz = ZoneInfo(self.timezone)
+        local_now = now.astimezone(tz)
+        if not is_within_quiet_daytime(local_now, self.timezone):
+            return 0
+
+        reminded = 0
+        for draft in await self.db.list_watching_sent_drafts():
+            sent_dt = _parse_iso(draft.get("sent_at"), tz)
+            if sent_dt is None:
+                continue
+            did = int(draft["id"])
+            thread_id = str(draft.get("sent_thread_id") or draft.get("gmail_thread_id") or "")
+            sent_msg_id = str(draft.get("sent_message_id") or "")
+            if not thread_id:
+                continue
+            try:
+                if await self.gmail.has_external_reply(thread_id, sent_msg_id):
+                    await self.db.update_draft_followup_status(did, "replied")
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed checking thread %s for reply: %s", thread_id, exc)
+                continue
+
+            if business_days_elapsed(sent_dt, local_now) >= business_days:
+                try:
+                    await self.send_veruska_followup(draft=draft)
+                    await self.db.update_draft_followup_status(did, "reminded")
+                    reminded += 1
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed sending follow-up nudge for draft %s: %s", did, exc)
+        return reminded
 
     async def report_poll_result(
         self,
