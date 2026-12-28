@@ -127,6 +127,7 @@ class ChatIntentResult(BaseModel):
     search_query: str | None = None
     recipient_query: str | None = None
     draft_instruction: str | None = None
+    attachment_queries: list[str] = Field(default_factory=list)
     reply_es: str
 
 

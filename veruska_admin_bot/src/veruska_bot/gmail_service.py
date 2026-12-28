@@ -356,6 +356,7 @@ class GmailService:
         subject: str,
         body: str,
         reply_to_message_id: str | None = None,
+        attachments: list[Attachment] | None = None,
     ) -> str:
         msg = email.message.EmailMessage()
         msg["To"] = to_email
@@ -366,6 +367,22 @@ class GmailService:
         plain_body, html_body = format_email_parts(body)
         msg.set_content(plain_body)
         msg.add_alternative(html_body, subtype="html")
+        total_bytes = 0
+        for att in (attachments or [])[:3]:
+            if total_bytes + len(att.data) > 10 * 1024 * 1024:
+                break
+            total_bytes += len(att.data)
+            mime = (att.mime_type or "application/octet-stream").split(";")[0].strip()
+            if "/" in mime:
+                maintype, subtype = mime.split("/", 1)
+            else:
+                maintype, subtype = "application", "octet-stream"
+            msg.add_attachment(
+                att.data,
+                maintype=maintype,
+                subtype=subtype,
+                filename=att.filename or "documento.bin",
+            )
         return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
     async def send_email(
@@ -375,8 +392,11 @@ class GmailService:
         body: str,
         thread_id: str | None = None,
         reply_to_message_id: str | None = None,
+        attachments: list[Attachment] | None = None,
     ) -> str:
-        raw = self._build_raw_mime(to_email, subject, body, reply_to_message_id)
+        raw = self._build_raw_mime(
+            to_email, subject, body, reply_to_message_id, attachments=attachments
+        )
         payload: dict[str, Any] = {"raw": raw}
         if thread_id:
             payload["threadId"] = thread_id
@@ -392,8 +412,9 @@ class GmailService:
         subject: str,
         body: str,
         thread_id: str | None = None,
+        attachments: list[Attachment] | None = None,
     ) -> str:
-        raw = self._build_raw_mime(to_email, subject, body)
+        raw = self._build_raw_mime(to_email, subject, body, attachments=attachments)
         message_obj: dict[str, Any] = {"raw": raw}
         if thread_id:
             message_obj["threadId"] = thread_id

@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS draft_replies (
     target_language TEXT NOT NULL,
     body_formal TEXT NOT NULL,
     summary_es TEXT NOT NULL,
+    attachment_doc_ids TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending_confirm',
     created_at TEXT NOT NULL
 );
@@ -193,6 +194,7 @@ class Database:
             "ALTER TABLE documents ADD COLUMN expiry_reminded_stages TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE tasks ADD COLUMN needs_initial_alert INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'action'",
+            "ALTER TABLE draft_replies ADD COLUMN attachment_doc_ids TEXT NOT NULL DEFAULT '[]'",
         ):
             try:
                 await self._conn.execute(ddl)
@@ -560,12 +562,13 @@ class Database:
         target_language: str,
         body_formal: str,
         summary_es: str,
+        attachment_doc_ids: list[int] | None = None,
     ) -> int:
         cur = await self.conn.execute(
             """
             INSERT INTO draft_replies
-            (gmail_thread_id, gmail_message_id, to_email, subject, target_language, body_formal, summary_es, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
+            (gmail_thread_id, gmail_message_id, to_email, subject, target_language, body_formal, summary_es, attachment_doc_ids, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_confirm', ?)
             """,
             (
                 gmail_thread_id,
@@ -575,6 +578,7 @@ class Database:
                 target_language,
                 body_formal,
                 summary_es,
+                json.dumps(list(attachment_doc_ids or [])),
                 _now_iso(),
             ),
         )

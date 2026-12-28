@@ -774,7 +774,13 @@ class TelegramAssistant:
             return
 
         if intent_res.intent == "draft_reply":
-            await self._start_ad_hoc_draft(message, intent_res.recipient_query or "", intent_res.draft_instruction or text or "", voice_bytes)
+            await self._start_ad_hoc_draft(
+                message,
+                intent_res.recipient_query or "",
+                intent_res.draft_instruction or text or "",
+                voice_bytes,
+                attachment_queries=list(intent_res.attachment_queries or []),
+            )
             return
 
         await message.reply_text(intent_res.reply_es)
@@ -830,8 +836,61 @@ class TelegramAssistant:
         )
         await self._send_draft_preview(message, draft_id, to_email, draft_res.subject, draft_res.body_formal, draft_res.summary_es)
 
+    async def _resolve_attachment_queries(
+        self, queries: list[str]
+    ) -> tuple[list[int], list[str], list[str]]:
+        doc_ids: list[int] = []
+        found_titles: list[str] = []
+        missing: list[str] = []
+        for q in queries[:5]:
+            clean = q.strip()
+            if not clean:
+                continue
+            hits = await self.db.search_documents(clean, limit=1)
+            if hits and hits[0].get("drive_file_id"):
+                did = int(hits[0]["id"])
+                if did not in doc_ids and len(doc_ids) < 3:
+                    doc_ids.append(did)
+                    found_titles.append(str(hits[0]["title"]))
+            else:
+                missing.append(clean)
+        return doc_ids, found_titles, missing
+
+    async def _download_draft_attachments(self, draft: dict[str, Any]) -> list[Any]:
+        import json as _json
+
+        from veruska_bot.models import Attachment
+
+        if self.drive is None:
+            return []
+        raw_ids = draft.get("attachment_doc_ids") or "[]"
+        try:
+            doc_ids = _json.loads(raw_ids) if isinstance(raw_ids, str) else list(raw_ids)
+        except (ValueError, TypeError):
+            return []
+        attachments: list[Attachment] = []
+        total_bytes = 0
+        for did in doc_ids[:3]:
+            doc = await self.db.get_document(int(did))
+            if not doc or not doc.get("drive_file_id"):
+                continue
+            try:
+                content, fname, mime = await self.drive.download_bytes(str(doc["drive_file_id"]))
+                if total_bytes + len(content) > 10 * 1024 * 1024:
+                    continue
+                total_bytes += len(content)
+                attachments.append(Attachment(filename=fname, mime_type=mime, data=content))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed downloading Drive attachment doc %s: %s", did, exc)
+        return attachments
+
     async def _start_ad_hoc_draft(
-        self, message: Any, recipient_query: str, instruction: str, voice_bytes: bytes | None
+        self,
+        message: Any,
+        recipient_query: str,
+        instruction: str,
+        voice_bytes: bytes | None,
+        attachment_queries: list[str] | None = None,
     ) -> None:
         to_email = await self.db.find_known_sender_email(recipient_query) if recipient_query else None
         if not to_email and self.gmail and recipient_query:
@@ -841,6 +900,7 @@ class TelegramAssistant:
                 to_email = None
         recipient_lang = "ca" if any(w in recipient_query.lower() for w in ("ajuntament", "generalitat", "escola", "gencat")) else "es"
         prof = await self.db.get_profile()
+        att_doc_ids, att_titles, missing_atts = await self._resolve_attachment_queries(attachment_queries or [])
         try:
             draft_res = await self.ai.compose_formal_reply(
                 instruction,
@@ -860,29 +920,57 @@ class TelegramAssistant:
             target_language=draft_res.target_language,
             body_formal=draft_res.body_formal,
             summary_es=draft_res.summary_es,
+            attachment_doc_ids=att_doc_ids,
         )
-        await self._send_draft_preview(message, draft_id, to_email, draft_res.subject, draft_res.body_formal, draft_res.summary_es)
+        await self._send_draft_preview(
+            message,
+            draft_id,
+            to_email,
+            draft_res.subject,
+            draft_res.body_formal,
+            draft_res.summary_es,
+            attachment_titles=att_titles,
+            missing_attachments=missing_atts,
+        )
 
     async def _revise_and_show_draft(
         self, message: Any, draft_id: int, change_request: str, voice_bytes: bytes | None
     ) -> None:
+        import json as _json
+
         existing = await self.db.get_draft_reply(draft_id)
         if not existing:
             await message.reply_text("No encontré ese borrador.")
             return
+        prof = await self.db.get_profile()
         try:
             draft_res = await self.ai.compose_formal_reply(
                 change_request,
                 f"Borrador anterior:\nAsunto: {existing['subject']}\n{existing['body_formal']}",
                 existing["target_language"],
                 voice_bytes,
+                profile_context=prof,
             )
         except AIAnalysisError:
             await message.reply_text("No pude actualizar el borrador ahora mismo. Inténtalo otra vez.")
             return
         await self.db.update_draft_body(draft_id, draft_res.body_formal, draft_res.summary_es)
+        att_titles: list[str] = []
+        try:
+            for did in _json.loads(existing.get("attachment_doc_ids") or "[]"):
+                d = await self.db.get_document(int(did))
+                if d:
+                    att_titles.append(str(d["title"]))
+        except (ValueError, TypeError):
+            pass
         await self._send_draft_preview(
-            message, draft_id, existing.get("to_email"), existing["subject"], draft_res.body_formal, draft_res.summary_es
+            message,
+            draft_id,
+            existing.get("to_email"),
+            existing["subject"],
+            draft_res.body_formal,
+            draft_res.summary_es,
+            attachment_titles=att_titles,
         )
 
     async def _send_draft_preview(
@@ -893,6 +981,8 @@ class TelegramAssistant:
         subject: str,
         body_formal: str,
         summary_es: str,
+        attachment_titles: list[str] | None = None,
+        missing_attachments: list[str] | None = None,
     ) -> None:
         from veruska_bot.gmail_service import format_email_parts
 
@@ -908,8 +998,15 @@ class TelegramAssistant:
                 "📝 <b>Texto listo para copiar y pegar</b>\n"
                 "<i>(No hay correo al que responder directamente, puedes pegarlo en la web o WhatsApp)</i>"
             )
+        att_lines = ""
+        if attachment_titles:
+            joined = ", ".join(html.escape(t) for t in attachment_titles)
+            att_lines += f"\n📎 <b>Adjuntos de Drive:</b> {joined}"
+        if missing_attachments:
+            miss = ", ".join(html.escape(m) for m in missing_attachments)
+            att_lines += f"\n⚠️ <i>No encontrado en Drive: {miss}</i>"
         text = (
-            f"{header}\n\n"
+            f"{header}{att_lines}\n\n"
             f"💬 <b>Resumen:</b> {html.escape(summary_es)}\n\n"
             f"<blockquote>{html.escape(clean_body)}</blockquote>"
         )
@@ -1077,23 +1174,28 @@ class TelegramAssistant:
                 await query.answer("No hay correo electrónico configurado.")
                 return
             if action == "send":
+                attachments = await self._download_draft_attachments(draft)
                 await self.gmail.send_email(
                     to_email=str(draft["to_email"]),
                     subject=str(draft["subject"]),
                     body=str(draft["body_formal"]),
                     thread_id=draft.get("gmail_thread_id"),
                     reply_to_message_id=draft.get("gmail_message_id"),
+                    attachments=attachments or None,
                 )
                 await self.db.update_draft_status(did, "sent")
                 await query.answer("¡Email enviado! 📤")
-                await query.edit_message_text(f"✅ Email enviado a {draft['to_email']}.")
+                att_note = f" (con {len(attachments)} adjunto(s) 📎)" if attachments else ""
+                await query.edit_message_text(f"✅ Email enviado a {draft['to_email']}{att_note}.")
                 return
             if action == "draft":
+                attachments = await self._download_draft_attachments(draft)
                 await self.gmail.create_draft(
                     to_email=str(draft["to_email"]),
                     subject=str(draft["subject"]),
                     body=str(draft["body_formal"]),
                     thread_id=draft.get("gmail_thread_id"),
+                    attachments=attachments or None,
                 )
                 await self.db.update_draft_status(did, "saved_draft")
                 await query.answer("Guardado en borradores de Gmail 📝")

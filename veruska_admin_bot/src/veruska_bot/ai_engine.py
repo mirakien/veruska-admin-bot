@@ -302,7 +302,7 @@ class AIEngine:
             "Clasifica su intención:\n"
             "- list_pending: pregunta qué tareas, facturas o pagos tiene pendientes.\n"
             "- search_document: pide buscar o que le envíes un documento/contrato/factura/póliza archivado (rellena search_query).\n"
-            "- draft_reply: pide escribir o responder un correo a alguien (rellena recipient_query y draft_instruction).\n"
+            "- draft_reply: pide escribir o responder un correo a alguien (rellena recipient_query, draft_instruction y, si pide adjuntar documentos de su Drive como NIE/padrón/factura, pon sus palabras clave en attachment_queries).\n"
             "- ask_question / general_chat: pregunta administrativa, explicación o charla normal."
         )
         hist_text = "\n".join(f"{h['role']}: {h['content']}" for h in history[-8:])
