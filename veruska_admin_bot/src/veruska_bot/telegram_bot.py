@@ -491,9 +491,10 @@ class TelegramAssistant:
         if failing_grades:
             lines.append("\n⚠️ <b>Note(s) à surveiller :</b>")
             for g in failing_grades[:8]:
+                stu = f"[{html.escape(str(g.student_name)[:40])}] " if getattr(g, "student_name", "") else ""
                 cmt = f" — <i>{html.escape(str(g.comment_es)[:180])}</i>" if g.comment_es else ""
                 lines.append(
-                    f"• <b>{html.escape(str(g.subject)[:80])}</b> : {html.escape(str(g.grade_text)[:40])}{cmt}"
+                    f"• {stu}<b>{html.escape(str(g.subject)[:80])}</b> : {html.escape(str(g.grade_text)[:40])}{cmt}"
                 )
         lines.append("\n👉 Commande complète : /notas · /colegio")
         await self._send_html_chunked(
@@ -745,8 +746,12 @@ class TelegramAssistant:
         if row.get("is_below_average"):
             return "⚠️"
         num = row.get("grade_numeric")
-        if num is not None and float(num) >= 8.0:
-            return "🌟"
+        scale_max = row.get("scale_max")
+        if num is not None:
+            if scale_max == 4:
+                return "🌟" if float(num) >= 3.0 else "✅"
+            if float(num) >= 8.0:
+                return "🌟"
         txt = str(row.get("grade_text") or "").upper()
         if re.search(r"(?<!\w)(?:AE|AN)(?!\w)|EXCEL|NOTABLE|SOBRESAL", txt):
             return "🌟"
@@ -759,25 +764,29 @@ class TelegramAssistant:
         rows = await self.db.list_school_grades()
         if not rows:
             await update.message.reply_text(
-                "🎓 <b>Notas de Aythana (Esemtia)</b>\n\n"
+                "🎓 <b>Notas escolares (Esemtia)</b>\n\n"
                 "Todavía no tengo boletines guardados.\n\n"
-                "👉 Envíame una 📸 captura o el PDF del boletín de Esemtia (o activa las notificaciones por email en Esemtia) y guardaré todas las materias aquí automáticamente.",
+                "👉 Envíame una 📸 captura o el PDF del boletín de Esemtia y guardaré todas las materias por alumna automáticamente.",
                 parse_mode="HTML",
             )
             return
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for r in rows[:40]:
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for r in rows[:60]:
+            student = str(r.get("student_name") or "").strip()
             term = str(r.get("term") or "Evaluación general").strip() or "Evaluación general"
-            grouped.setdefault(term, []).append(r)
+            grouped.setdefault((student, term), []).append(r)
 
-        lines = ["🎓 <b>Notas de Aythana (Esemtia)</b>"]
-        for term, items in grouped.items():
-            lines.append(f"\n📘 <b>{html.escape(term)}</b>")
+        lines = ["🎓 <b>Notas escolares (Esemtia)</b>"]
+        for (student, term), items in grouped.items():
+            hdr = f"{html.escape(student)} — {html.escape(term)}" if student else html.escape(term)
+            lines.append(f"\n📘 <b>{hdr}</b>")
             for r in items:
                 badge = self._grade_badge(r)
                 subj = html.escape(str(r["subject"])[:80])
                 grade = html.escape(str(r["grade_text"])[:40])
-                lines.append(f"{badge} <b>{subj}</b>: {grade}")
+                abs_pct = r.get("absenteeism_pct")
+                abs_str = f" · ⏱️ {float(abs_pct):.0f}% abs." if abs_pct is not None and float(abs_pct) >= 5.0 else ""
+                lines.append(f"{badge} <b>{subj}</b>: {grade}{abs_str}")
                 if r.get("comment_es"):
                     lines.append(f"   💬 <i>{html.escape(str(r['comment_es'])[:280])}</i>")
         await self._send_html_chunked(
@@ -809,13 +818,15 @@ class TelegramAssistant:
             lines.append("\n📅 <b>Próximos exámenes, deberes y salidas:</b>")
             for ev in upcoming:
                 icon = type_icons.get(str(ev["event_type"]), "📅")
+                stu = f"[{html.escape(str(ev['student_name'])[:30])}] " if ev.get("student_name") else ""
                 d_str = f" — <b>{html.escape(str(ev['event_date']))}</b>" if ev.get("event_date") else ""
-                lines.append(f"{icon} {html.escape(str(ev['title_es'])[:140])}{d_str}")
+                lines.append(f"{icon} {stu}{html.escape(str(ev['title_es'])[:140])}{d_str}")
         if absences:
             lines.append("\n🚨 <b>Ausencias recientes:</b>")
             for ab in absences:
+                stu = f"[{html.escape(str(ab['student_name'])[:30])}] " if ab.get("student_name") else ""
                 d_str = f" ({html.escape(str(ab['event_date']))})" if ab.get("event_date") else ""
-                lines.append(f"• {html.escape(str(ab['title_es'])[:140])}{d_str}")
+                lines.append(f"• {stu}{html.escape(str(ab['title_es'])[:140])}{d_str}")
         if messages:
             lines.append("\n📬 <b>Últimos avisos traducidos:</b>")
             for m in messages:

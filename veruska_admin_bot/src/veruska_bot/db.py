@@ -145,10 +145,13 @@ CREATE TABLE IF NOT EXISTS user_profile (
 CREATE TABLE IF NOT EXISTS school_grades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     document_id INTEGER,
+    student_name TEXT NOT NULL DEFAULT '',
     subject TEXT NOT NULL,
     subject_norm TEXT NOT NULL,
     grade_text TEXT NOT NULL,
     grade_numeric REAL,
+    scale_max INTEGER,
+    absenteeism_pct REAL,
     term TEXT NOT NULL DEFAULT '',
     term_norm TEXT NOT NULL DEFAULT '',
     comment_es TEXT,
@@ -162,6 +165,7 @@ CREATE TABLE IF NOT EXISTS school_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     document_id INTEGER,
     source_uid TEXT UNIQUE,
+    student_name TEXT NOT NULL DEFAULT '',
     event_type TEXT NOT NULL,
     title_es TEXT NOT NULL,
     event_date TEXT,
@@ -230,6 +234,10 @@ class Database:
             "ALTER TABLE draft_replies ADD COLUMN sent_thread_id TEXT",
             "ALTER TABLE draft_replies ADD COLUMN sent_message_id TEXT",
             "ALTER TABLE draft_replies ADD COLUMN followup_status TEXT NOT NULL DEFAULT 'none'",
+            "ALTER TABLE school_grades ADD COLUMN student_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE school_grades ADD COLUMN scale_max INTEGER",
+            "ALTER TABLE school_grades ADD COLUMN absenteeism_pct REAL",
+            "ALTER TABLE school_events ADD COLUMN student_name TEXT NOT NULL DEFAULT ''",
         ):
             try:
                 await self._conn.execute(ddl)
@@ -977,8 +985,11 @@ class Database:
             grade_text = str(g.grade_text).strip()
             if not subject or not grade_text:
                 continue
+            student_name = str(getattr(g, "student_name", "") or "").strip()
             term = str(g.term or "").strip()
-            subj_norm = re.sub(r"\s+", " ", subject.lower())
+            base_subj_norm = re.sub(r"\s+", " ", subject.lower())
+            student_norm = re.sub(r"\s+", " ", student_name.lower())
+            subj_norm = f"{student_norm}::{base_subj_norm}" if student_norm else base_subj_norm
             term_norm = re.sub(r"\s+", " ", term.lower())
 
             async with self.conn.execute(
@@ -995,13 +1006,16 @@ class Database:
             await self.conn.execute(
                 """
                 INSERT INTO school_grades
-                (document_id, subject, subject_norm, grade_text, grade_numeric, term, term_norm, comment_es, is_below_average, recorded_date, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (document_id, student_name, subject, subject_norm, grade_text, grade_numeric, scale_max, absenteeism_pct, term, term_norm, comment_es, is_below_average, recorded_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(subject_norm, term_norm) DO UPDATE SET
                     document_id = COALESCE(excluded.document_id, school_grades.document_id),
+                    student_name = COALESCE(NULLIF(TRIM(excluded.student_name), ''), school_grades.student_name),
                     subject = excluded.subject,
                     grade_text = excluded.grade_text,
                     grade_numeric = excluded.grade_numeric,
+                    scale_max = COALESCE(excluded.scale_max, school_grades.scale_max),
+                    absenteeism_pct = COALESCE(excluded.absenteeism_pct, school_grades.absenteeism_pct),
                     term = excluded.term,
                     comment_es = COALESCE(NULLIF(TRIM(excluded.comment_es), ''), school_grades.comment_es),
                     is_below_average = excluded.is_below_average,
@@ -1010,10 +1024,13 @@ class Database:
                 """,
                 (
                     document_id,
+                    student_name,
                     subject,
                     subj_norm,
                     grade_text,
                     g.grade_numeric,
+                    getattr(g, "scale_max", None),
+                    getattr(g, "absenteeism_pct", None),
                     term,
                     term_norm,
                     g.comment_es,
@@ -1035,7 +1052,7 @@ class Database:
                 """
                 SELECT * FROM school_grades
                 WHERE term_norm = ?
-                ORDER BY subject ASC
+                ORDER BY student_name ASC, subject ASC
                 """,
                 (re.sub(r"\s+", " ", term.strip().lower()),),
             ) as cur:
@@ -1043,7 +1060,7 @@ class Database:
         async with self.conn.execute(
             """
             SELECT * FROM school_grades
-            ORDER BY term DESC, subject ASC
+            ORDER BY student_name ASC, term DESC, subject ASC
             """
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
@@ -1066,6 +1083,7 @@ class Database:
         source_uid: str | None = None,
     ) -> tuple[int, bool]:
         """Atomically insert/upsert school event and return (id, is_new)."""
+        student_name = str(getattr(event, "student_name", "") or "").strip()
         if source_uid:
             async with self.conn.execute(
                 "SELECT id FROM school_events WHERE source_uid = ?", (source_uid,)
@@ -1074,9 +1092,10 @@ class Database:
             async with self.conn.execute(
                 """
                 INSERT INTO school_events
-                (document_id, source_uid, event_type, title_es, event_date, summary_es, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (document_id, source_uid, student_name, event_type, title_es, event_date, summary_es, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source_uid) DO UPDATE SET
+                    student_name = COALESCE(NULLIF(TRIM(excluded.student_name), ''), school_events.student_name),
                     event_type = excluded.event_type,
                     title_es = excluded.title_es,
                     event_date = excluded.event_date,
@@ -1086,6 +1105,7 @@ class Database:
                 (
                     document_id,
                     source_uid,
+                    student_name,
                     str(event.event_type),
                     str(event.title_es),
                     event.event_date,
@@ -1101,11 +1121,12 @@ class Database:
         cur = await self.conn.execute(
             """
             INSERT INTO school_events
-            (document_id, source_uid, event_type, title_es, event_date, summary_es, created_at)
-            VALUES (?, NULL, ?, ?, ?, ?, ?)
+            (document_id, source_uid, student_name, event_type, title_es, event_date, summary_es, created_at)
+            VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
             """,
             (
                 document_id,
+                student_name,
                 str(event.event_type),
                 str(event.title_es),
                 event.event_date,

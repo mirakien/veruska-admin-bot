@@ -72,10 +72,10 @@ Reglas estrictas:
 7. Detecta si es una renovación automática (is_subscription_renewal=true) y si además es el fin de una prueba gratuita o suscripción a cancelar antes del primer cobro (is_free_trial=true).
 8. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
 9. Si el documento es oficial/personal de Veruska (NIE, padrón, CatSalut/TSI, colegio de Aythana) y muestra claramente sus datos personales, extrae solo los presentes en extracted_profile con claves exactas de: nie, phone, address, catsalut_tsi, school_name, school_class, school_email, child_name. No inventes ni adivines nada.
-10. MODO ESCUELA AYTHANA & ESEMTIA: todo correo o documento de Esemtia (edu.esemtia.com), colegio, escola, AMPA/AFA, menjador, sortida/excursió, autoritzacions, reunions, deures, exàmens, absències o boletín/butlletí de notas clasifícalo SIEMPRE en "07_Escuela_Aythana", tradúcelo del catalán a español súper claro y:
+10. MODO ESCUELA & ESEMTIA (multi-hijos): todo correo o documento de Esemtia (edu.esemtia.com / comunicacion.esemtia.com), colegio, escola, AMPA/AFA, menjador, sortida/excursió, autoritzacions, reunions, deures, exàmens, absències o boletín/butlletí de notas clasifícalo SIEMPRE en "07_Escuela_Aythana", tradúcelo del catalán a español súper claro y:
     - Si incluye fecha/hora de reunión, salida, examen o festivo escolar, rellena calendar_event.
-    - Si contiene notas/calificaciones o un boletín escolar (en catalán: NA/AS/AN/AE, Insuficient/Suficient/Bé/Notable/Excel·lent o 0-10), extrae TODAS las materias en school_grades (subject, grade_text, grade_numeric si aplica, term como '1r Trimestre', comment_es traducido al español y is_below_average=true si es suspenso / <5 / NA / Insuficient).
-    - Si anuncia un examen, deberes, ausencia/falta, excursión, reunión o aviso importante de Esemtia, añádelo también en school_events (event_type: exam|homework|absence|trip|meeting|message).
+    - Si contiene notas/calificaciones o un boletín escolar, extrae TODAS las materias en school_grades indicando student_name (nombre del alumno/a si aparece), subject, grade_text, grade_numeric, scale_max (pon 4 si es escala catalana ESO de 1 a 4 donde 1=suspenso y 2-4=aprobado; pon 10 si es escala 0-10), absenteeism_pct (porcentaje de absentismo si aparece), term (ej. '1a Av.'), comment_es traducido al español y is_below_average=true si es suspenso (1 en escala 1-4, <5 en escala 0-10, o NA / No assolit / No assoliment / Insuficient).
+    - Si anuncia un examen, deberes, ausencia/falta, excursión, reunión o aviso importante de Esemtia, añádelo también en school_events (student_name si aparece, event_type: exam|homework|absence|trip|meeting|message).
 """
 
 

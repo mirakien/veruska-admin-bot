@@ -279,7 +279,8 @@ class AdminOrchestrator:
         )
         new_absences: list[Any] = []
         for ev in events:
-            ev_key = f"ev:{ev.event_type}:{ev.event_date or doc_date}:{ev.title_es.strip().lower()[:80]}"
+            stu_part = str(getattr(ev, "student_name", "") or "").strip().lower()[:30]
+            ev_key = f"ev:{stu_part}:{ev.event_type}:{ev.event_date or doc_date}:{ev.title_es.strip().lower()[:80]}"
             _, is_new = await self.db.record_school_event_with_status(
                 doc_id, ev, source_uid=ev_key
             )

@@ -57,40 +57,50 @@ _PASSING_GRADE_RE = re.compile(
 _NUMERIC_IN_TEXT_RE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)(?:\s*(?:/|sobre)\s*10)?(?!\d)", re.IGNORECASE)
 
 
-def is_failing_grade(grade_text: str | None, grade_numeric: float | None) -> bool:
-    """Detect Catalan (NA/No assoliment/Insuficient) or numeric (<5.0) below-average school grades."""
+def is_failing_grade(
+    grade_text: str | None,
+    grade_numeric: float | None,
+    scale_max: int | None = None,
+) -> bool:
+    """Detect Catalan qualitative (NA/No assoliment) or numeric (<2 on 1-4 ESO scale, <5 on 0-10) failing grades."""
     text = (grade_text or "").strip()
     if text and _FAILING_GRADE_RE.search(text):
         return True
+    threshold = 2.0 if scale_max == 4 else 5.0
     if grade_numeric is not None:
-        return float(grade_numeric) < 5.0
+        return float(grade_numeric) < threshold
     if not text:
         return False
     m = _NUMERIC_IN_TEXT_RE.search(text)
     if m:
         try:
             val = float(m.group(1).replace(",", "."))
-            if 0.0 <= val <= 10.0:
-                return val < 5.0
+            max_bound = 4.0 if scale_max == 4 else 10.0
+            if 0.0 <= val <= max_bound:
+                return val < threshold
         except ValueError:
             return False
     return False
 
 
 class SchoolGradeEntry(BaseModel):
+    student_name: str = ""
     subject: str
     grade_text: str
     grade_numeric: float | None = None
+    scale_max: int | None = None
+    absenteeism_pct: float | None = None
     term: str | None = None
     comment_es: str | None = None
     is_below_average: bool = False
 
     @model_validator(mode="after")
     def _sync_below_average(self) -> SchoolGradeEntry:
-        if is_failing_grade(self.grade_text, self.grade_numeric):
+        threshold = 2.0 if self.scale_max == 4 else 5.0
+        if is_failing_grade(self.grade_text, self.grade_numeric, scale_max=self.scale_max):
             self.is_below_average = True
         elif not _FAILING_GRADE_RE.search(self.grade_text or "") and (
-            (self.grade_numeric is not None and float(self.grade_numeric) >= 5.0)
+            (self.grade_numeric is not None and float(self.grade_numeric) >= threshold)
             or bool(_PASSING_GRADE_RE.search(self.grade_text or ""))
         ):
             self.is_below_average = False
@@ -101,6 +111,7 @@ SchoolEventType = Literal["exam", "homework", "absence", "trip", "meeting", "mes
 
 
 class SchoolEventEntry(BaseModel):
+    student_name: str = ""
     event_type: SchoolEventType = "message"
     title_es: str
     event_date: str | None = None
