@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS documents (
     amount REAL,
     currency TEXT,
     due_date TEXT,
+    expiry_date TEXT,
+    expiry_reminded_stages TEXT NOT NULL DEFAULT '[]',
     iban_or_ref TEXT,
     drive_file_id TEXT,
     drive_link TEXT,
@@ -83,6 +85,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     calendar_event_id TEXT,
     telegram_message_id INTEGER,
     needs_initial_alert INTEGER NOT NULL DEFAULT 0,
+    task_kind TEXT NOT NULL DEFAULT 'action',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -179,7 +182,10 @@ class Database:
         for ddl in (
             "ALTER TABLE documents ADD COLUMN rfc_message_id TEXT",
             "ALTER TABLE documents ADD COLUMN detected_language TEXT NOT NULL DEFAULT 'es'",
+            "ALTER TABLE documents ADD COLUMN expiry_date TEXT",
+            "ALTER TABLE documents ADD COLUMN expiry_reminded_stages TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE tasks ADD COLUMN needs_initial_alert INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN task_kind TEXT NOT NULL DEFAULT 'action'",
         ):
             try:
                 await self._conn.execute(ddl)
@@ -296,14 +302,15 @@ class Database:
         contact_email: str | None = None,
         rfc_message_id: str | None = None,
         detected_language: str = "es",
+        expiry_date: str | None = None,
     ) -> int:
         cur = await self.conn.execute(
             """
             INSERT INTO documents
-            (source, category, title, sender_org, doc_date, amount, currency, due_date, iban_or_ref,
+            (source, category, title, sender_org, doc_date, amount, currency, due_date, expiry_date, iban_or_ref,
              drive_file_id, drive_link, summary_es, searchable_text, gmail_thread_id, gmail_message_id,
              rfc_message_id, detected_language, contact_email, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 source,
@@ -314,6 +321,7 @@ class Database:
                 amount,
                 currency,
                 due_date,
+                expiry_date,
                 iban_or_ref,
                 drive_file_id,
                 drive_link,
@@ -411,14 +419,15 @@ class Database:
         calendar_event_id: str | None = None,
         created_at: str | None = None,
         needs_initial_alert: bool = False,
+        task_kind: str = "action",
     ) -> int:
         ts = created_at or _now_iso()
         cur = await self.conn.execute(
             """
             INSERT INTO tasks
             (document_id, title_es, description_es, category, urgency, amount, currency, due_date,
-             status, grace_until, ha_todo_uid, calendar_event_id, needs_initial_alert, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+             status, grace_until, ha_todo_uid, calendar_event_id, needs_initial_alert, task_kind, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 document_id,
@@ -433,6 +442,7 @@ class Database:
                 ha_todo_uid,
                 calendar_event_id,
                 1 if needs_initial_alert else 0,
+                task_kind,
                 ts,
                 ts,
             ),
@@ -661,3 +671,73 @@ class Database:
             "active_tasks": active_tasks,
             "urgent_tasks": urgent_tasks,
         }
+
+    async def list_expiring_documents(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM documents
+            WHERE expiry_date IS NOT NULL AND expiry_date != ''
+            ORDER BY expiry_date ASC
+            """
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def has_expiry_stage_sent(self, document_id: int, stage: str) -> bool:
+        doc = await self.get_document(document_id)
+        if not doc:
+            return True
+        stages: list[str] = json.loads(doc.get("expiry_reminded_stages") or "[]")
+        return stage in stages
+
+    async def mark_expiry_stage_sent(self, document_id: int, stage: str) -> bool:
+        doc = await self.get_document(document_id)
+        if not doc:
+            return False
+        stages: list[str] = json.loads(doc.get("expiry_reminded_stages") or "[]")
+        if stage in stages:
+            return False
+        stages.append(stage)
+        await self.conn.execute(
+            "UPDATE documents SET expiry_reminded_stages = ? WHERE id = ?",
+            (json.dumps(stages), document_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def get_morning_brief_items(self, today_iso: str) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE status IN ('pending', 'snoozed')
+              AND due_date IS NOT NULL
+              AND due_date <= ?
+            ORDER BY due_date ASC, urgency DESC
+            """,
+            (today_iso[:10],),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_finance_rows(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT
+                t.id,
+                COALESCE(d.doc_date, substr(t.created_at, 1, 10)) AS doc_date,
+                COALESCE(d.sender_org, t.title_es) AS sender_org,
+                t.title_es,
+                t.category,
+                t.amount,
+                COALESCE(t.currency, 'EUR') AS currency,
+                t.due_date,
+                t.status,
+                d.iban_or_ref
+            FROM tasks t
+            LEFT JOIN documents d ON d.id = t.document_id
+            WHERE t.amount IS NOT NULL
+            ORDER BY
+                CASE WHEN t.status IN ('pending', 'snoozed') THEN 0 ELSE 1 END,
+                CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
+                t.due_date ASC
+            """
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
