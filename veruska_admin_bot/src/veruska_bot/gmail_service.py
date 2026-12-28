@@ -373,8 +373,9 @@ class GmailService:
                 break
             total_bytes += len(att.data)
             mime = (att.mime_type or "application/octet-stream").split(";")[0].strip()
-            if "/" in mime:
-                maintype, subtype = mime.split("/", 1)
+            parts = mime.split("/", 1) if "/" in mime else []
+            if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+                maintype, subtype = parts[0].strip(), parts[1].strip()
             else:
                 maintype, subtype = "application", "octet-stream"
             msg.add_attachment(
@@ -435,14 +436,16 @@ class GmailService:
                 .execute()
             )
             messages = list(thread.get("messages") or [])
-            start_idx = 0
+            found_idx: int | None = None
             for idx, m in enumerate(messages):
-                if str(m.get("id")) == sent_message_id:
-                    start_idx = idx + 1
+                if sent_message_id and str(m.get("id")) == sent_message_id:
+                    found_idx = idx
                     break
-            for m in messages[start_idx:]:
+            if found_idx is None:
+                return False
+            for m in messages[found_idx + 1 :]:
                 labels = set(m.get("labelIds") or [])
-                if "SENT" not in labels and "DRAFT" not in labels:
+                if not (labels & {"SENT", "DRAFT", "SPAM", "TRASH"}):
                     return True
             return False
 

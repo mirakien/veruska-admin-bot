@@ -53,7 +53,10 @@ def compute_daytime_grace_until(
 def _parse_iso(ts: str | None, tz: ZoneInfo) -> datetime | None:
     if not ts:
         return None
-    dt = datetime.fromisoformat(ts)
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=tz)
     return dt.astimezone(tz)
@@ -190,7 +193,7 @@ class SchedulerEngine:
                             and 10 <= local_now.hour < 20
                         ):
                             sent = await self.ha.send_alexa_alert(
-                                f"Aviso importante para Veruska: hoy vence {task['title_es']}."
+                                "Aviso importante para Veruska. Hoy vence un asunto urgente en tu Telegram."
                             )
                             if sent:
                                 stats["alexa"] += 1

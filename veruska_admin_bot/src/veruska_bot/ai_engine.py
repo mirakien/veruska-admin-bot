@@ -19,30 +19,10 @@ from veruska_bot.models import (
     TriageResult,
 )
 
-_FINANCIAL_CONTEXT_KEYWORDS = (
-    "banco",
-    "bank",
-    "caixa",
-    "bbva",
-    "santander",
-    "sabadell",
-    "iban",
-    "cuenta",
-    "domiciliación",
-    "domiciliacion",
-    "devolución",
-    "devolucion",
-    "pago",
-    "pagament",
-    "factura",
-    "recibo",
-    "rebut",
-    "reembolso",
-    "transferencia",
-    "pepper",
-    "hacienda",
-    "aeat",
-    "atc",
+_FINANCIAL_CONTEXT_RE = re.compile(
+    r"(?<!\w)(?:iban|cuenta\s+bancaria|domiciliaci[oó]n|devoluci[oó]n|reembolso|transferencia|"
+    r"caixabank|bbva|santander|sabadell|pepper|hacienda|aeat|atc\.gencat)(?!\w)",
+    re.IGNORECASE,
 )
 
 
@@ -50,8 +30,7 @@ def filter_profile_for_email(profile: dict[str, str], context_text: str) -> dict
     """Return only profile fields appropriate for the email context (never leak IBAN into unrelated emails)."""
     if not profile:
         return {}
-    lower = (context_text or "").lower()
-    is_financial = any(kw in lower for kw in _FINANCIAL_CONTEXT_KEYWORDS)
+    is_financial = bool(_FINANCIAL_CONTEXT_RE.search(context_text or ""))
     filtered: dict[str, str] = {}
     for key, val in profile.items():
         if not val:

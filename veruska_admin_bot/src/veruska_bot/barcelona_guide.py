@@ -12,15 +12,33 @@ class BureaucracyGuide:
     tip_es: str
 
 
-_GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
+_CATSALUT_GUIDE = BureaucracyGuide(
+    name="CatSalut / La Meva Salut",
+    official_url="https://lamevasalut.gencat.cat/",
+    checklist=("Tarjeta sanitaria (TSI)", "NIE o DNI", "Informe o receta anterior (si aplica)"),
+    tip_es="Entra solo en lamevasalut.gencat.cat (es gratuito y oficial).",
+)
+
+_GENERIC_GENERALITAT_GUIDE = BureaucracyGuide(
+    name="Generalitat de Catalunya",
+    official_url="https://web.gencat.cat/",
+    checklist=("NIE/DNI", "Número de expediente o identificador del trámite"),
+    tip_es="Si el formulario está solo en catalán, envíame una captura y te digo qué poner en cada casilla.",
+)
+
+_SPECIFIC_GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
     (
-        ("catsalut", "meva salut", "cap", "ics.gencat", "salut", "tarjeta sanitaria", "tsi"),
+        ("escola", "escuela", "colegio", "col·legi", "ampa", "afa", "menjador", "edubcn", "aythana", "absència", "ausencia escolar"),
         BureaucracyGuide(
-            name="CatSalut / La Meva Salut",
-            official_url="https://lamevasalut.gencat.cat/",
-            checklist=("Tarjeta sanitaria (TSI)", "NIE o DNI", "Informe o receta anterior (si aplica)"),
-            tip_es="Entra solo en lamevasalut.gencat.cat (es gratuito y oficial).",
+            name="Escola d'Aythana / Consorci d'Educació de Barcelona",
+            official_url="https://www.edubcn.cat/",
+            checklist=("Autorización firmada (si es salida/excursión)", "Justificante médico o nota (si es ausencia)", "Tarjeta sanitaria TSI (para salidas)"),
+            tip_es="Dime por voz qué quieres contestar al colegio y lo redacto en catalán formal perfecto.",
         ),
+    ),
+    (
+        ("catsalut", "meva salut", "centre d'atenció primària", "ics.gencat", "salut", "tarjeta sanitaria", "tsi"),
+        _CATSALUT_GUIDE,
     ),
     (
         ("extranjería", "extranjeria", "cita previa", "policía", "policia", "tie", "nie", "toma de huellas"),
@@ -67,34 +85,27 @@ _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
             tip_es="Tu vida laboral y citas se gestionan gratis en sede.seg-social.gob.es.",
         ),
     ),
-    (
-        ("escola", "escuela", "colegio", "col·legi", "ampa", "afa", "menjador", "edubcn", "aythana", "absència", "ausencia escolar"),
-        BureaucracyGuide(
-            name="Escola d'Aythana / Consorci d'Educació de Barcelona",
-            official_url="https://www.edubcn.cat/",
-            checklist=("Autorización firmada (si es salida/excursión)", "Justificante médico o nota (si es ausencia)", "Tarjeta sanitaria TSI (para salidas)"),
-            tip_es="Dime por voz qué quieres contestar al colegio y lo redacto en catalán formal perfecto.",
-        ),
-    ),
-    (
-        ("generalitat", "gencat", "ensenyament", "beca"),
-        BureaucracyGuide(
-            name="Generalitat de Catalunya",
-            official_url="https://web.gencat.cat/",
-            checklist=("NIE/DNI", "Número de expediente o identificador del trámite"),
-            tip_es="Si el formulario está solo en catalán, envíame una captura y te digo qué poner en cada casilla.",
-        ),
-    ),
 )
 
 
 def lookup_barcelona_guide(sender_org: str, text: str = "") -> BureaucracyGuide | None:
-    """Return official Spain/Catalonia portal link and checklist (sender_org matched first)."""
-    for haystack in (sender_org.lower(), text.lower()):
-        if not haystack.strip():
+    """Return official Spain/Catalonia portal link and checklist (specific guides beat generic Generalitat)."""
+    # 1. Check all specific guides (sender_org first, then text)
+    for raw in (sender_org, text):
+        if not raw or not raw.strip():
             continue
-        for keywords, guide in _GUIDES:
+        lower = raw.lower()
+        for keywords, guide in _SPECIFIC_GUIDES:
             for kw in keywords:
-                if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", haystack):
+                if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", lower):
                     return guide
+        # Uppercase "CAP" only (avoids Catalan lowercase word "cap" meaning "no/any")
+        if re.search(r"(?<!\w)CAP(?!\w)", raw):
+            return _CATSALUT_GUIDE
+
+    # 2. Fallback to generic Generalitat guide only when no specific guide matched
+    combined = f"{sender_org} {text}".lower()
+    for kw in ("generalitat", "gencat", "ensenyament", "beca"):
+        if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", combined):
+            return _GENERIC_GENERALITAT_GUIDE
     return None

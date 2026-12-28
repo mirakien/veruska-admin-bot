@@ -624,18 +624,22 @@ class Database:
         sent_thread_id: str | None,
         sent_at: str,
     ) -> None:
-        followup = "watching" if sent_thread_id else "none"
         await self.conn.execute(
             """
             UPDATE draft_replies
             SET status = 'sent',
                 sent_message_id = ?,
-                sent_thread_id = COALESCE(?, gmail_thread_id),
+                sent_thread_id = COALESCE(NULLIF(?, ''), gmail_thread_id),
                 sent_at = ?,
-                followup_status = ?
+                followup_status = CASE
+                    WHEN COALESCE(NULLIF(?, ''), gmail_thread_id) IS NOT NULL
+                         AND COALESCE(NULLIF(?, ''), gmail_thread_id) != ''
+                    THEN 'watching'
+                    ELSE 'none'
+                END
             WHERE id = ?
             """,
-            (sent_message_id, sent_thread_id, sent_at, followup, draft_id),
+            (sent_message_id, sent_thread_id or "", sent_at, sent_thread_id or "", sent_thread_id or "", draft_id),
         )
         await self.conn.commit()
 
@@ -855,25 +859,42 @@ class Database:
             return {str(r["field_key"]): str(r["field_value"]) for r in await cur.fetchall()}
 
     async def get_previous_org_amount(
-        self, sender_org: str, currency: str, exclude_doc_id: int
+        self,
+        sender_org: str,
+        currency: str,
+        exclude_doc_id: int,
+        category: str | None = None,
     ) -> float | None:
         org = (sender_org or "").strip().lower()
         cur_code = (currency or "EUR").strip().upper()
         if not org or org == "desconocido":
             return None
-        async with self.conn.execute(
+        if category:
+            sql = """
+                SELECT amount FROM documents
+                WHERE LOWER(sender_org) = ?
+                  AND UPPER(COALESCE(currency, 'EUR')) = ?
+                  AND category = ?
+                  AND id != ?
+                  AND amount IS NOT NULL
+                  AND amount > 0
+                ORDER BY COALESCE(doc_date, substr(created_at, 1, 10)) DESC, id DESC
+                LIMIT 1
             """
-            SELECT amount FROM documents
-            WHERE LOWER(sender_org) = ?
-              AND UPPER(COALESCE(currency, 'EUR')) = ?
-              AND id != ?
-              AND amount IS NOT NULL
-              AND amount > 0
-            ORDER BY COALESCE(doc_date, substr(created_at, 1, 10)) DESC, id DESC
-            LIMIT 1
-            """,
-            (org, cur_code, exclude_doc_id),
-        ) as cur:
+            params: tuple[Any, ...] = (org, cur_code, category, exclude_doc_id)
+        else:
+            sql = """
+                SELECT amount FROM documents
+                WHERE LOWER(sender_org) = ?
+                  AND UPPER(COALESCE(currency, 'EUR')) = ?
+                  AND id != ?
+                  AND amount IS NOT NULL
+                  AND amount > 0
+                ORDER BY COALESCE(doc_date, substr(created_at, 1, 10)) DESC, id DESC
+                LIMIT 1
+            """
+            params = (org, cur_code, exclude_doc_id)
+        async with self.conn.execute(sql, params) as cur:
             row = await cur.fetchone()
             return float(row["amount"]) if row else None
 

@@ -51,6 +51,38 @@ class CalendarEventData(BaseModel):
     location: str | None = None
 
 
+class ExtractedProfile(BaseModel):
+    """Typed non-financial identity fields safe for Gemini response_schema (never includes bank_iban)."""
+
+    nie: str | None = None
+    phone: str | None = None
+    address: str | None = None
+    catsalut_tsi: str | None = None
+    child_name: str | None = None
+    school_name: str | None = None
+    school_class: str | None = None
+    school_email: str | None = None
+
+    def to_non_empty_dict(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k in (
+            "nie",
+            "phone",
+            "address",
+            "catsalut_tsi",
+            "child_name",
+            "school_name",
+            "school_class",
+            "school_email",
+        ):
+            raw = getattr(self, k, None)
+            if isinstance(raw, str):
+                val = raw.strip()
+                if val and len(val) <= 200:
+                    out[k] = val
+        return out
+
+
 class TriageResult(BaseModel):
     classification: EmailClassification
     detected_language: str = "es"
@@ -71,20 +103,24 @@ class TriageResult(BaseModel):
     calendar_event: CalendarEventData | None = None
     phishing_reasons: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
-    extracted_profile: dict[str, str] = Field(default_factory=dict)
+    extracted_profile: ExtractedProfile | None = None
 
     @field_validator("extracted_profile", mode="before")
     @classmethod
-    def _validate_extracted_profile(cls, value: object) -> dict[str, str]:
-        if not isinstance(value, dict):
-            return {}
-        cleaned: dict[str, str] = {}
-        for k, v in value.items():
-            key = str(k).strip().lower()
-            val = str(v).strip() if v is not None else ""
-            if key in PROFILE_FIELDS and val and len(val) <= 200:
-                cleaned[key] = val
-        return cleaned
+    def _validate_extracted_profile(cls, value: object) -> ExtractedProfile | None:
+        if value is None:
+            return None
+        if isinstance(value, ExtractedProfile):
+            return value
+        if isinstance(value, dict):
+            allowed = set(ExtractedProfile.model_fields.keys())
+            filtered = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in value.items()
+                if str(k).strip().lower() in allowed and v is not None and str(v).strip()
+            }
+            return ExtractedProfile(**filtered) if filtered else None
+        return None
 
     @field_validator("due_date", "expiry_date", mode="before")
     @classmethod
