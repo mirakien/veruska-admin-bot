@@ -141,6 +141,33 @@ CREATE TABLE IF NOT EXISTS user_profile (
     source_doc_id INTEGER,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS school_grades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER,
+    subject TEXT NOT NULL,
+    subject_norm TEXT NOT NULL,
+    grade_text TEXT NOT NULL,
+    grade_numeric REAL,
+    term TEXT NOT NULL DEFAULT '',
+    term_norm TEXT NOT NULL DEFAULT '',
+    comment_es TEXT,
+    is_below_average INTEGER NOT NULL DEFAULT 0,
+    recorded_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(subject_norm, term_norm)
+);
+
+CREATE TABLE IF NOT EXISTS school_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER,
+    source_uid TEXT UNIQUE,
+    event_type TEXT NOT NULL,
+    title_es TEXT NOT NULL,
+    event_date TEXT,
+    summary_es TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -933,3 +960,199 @@ class Database:
             "by_category": by_category,
             "items": rows,
         }
+
+    async def upsert_school_grades(
+        self,
+        document_id: int | None,
+        grades: list[Any],
+        recorded_date: str,
+    ) -> tuple[int, list[Any]]:
+        """Upsert grades (guarding against stale overwrites); return (saved_count, newly_failing_grades)."""
+        saved = 0
+        newly_failing: list[Any] = []
+        now_iso = _now_iso()
+        rec_date = recorded_date[:10]
+        for g in grades:
+            subject = str(g.subject).strip()
+            grade_text = str(g.grade_text).strip()
+            if not subject or not grade_text:
+                continue
+            term = str(g.term or "").strip()
+            subj_norm = re.sub(r"\s+", " ", subject.lower())
+            term_norm = re.sub(r"\s+", " ", term.lower())
+
+            async with self.conn.execute(
+                "SELECT is_below_average, recorded_date FROM school_grades WHERE subject_norm = ? AND term_norm = ?",
+                (subj_norm, term_norm),
+            ) as cur:
+                prev = await cur.fetchone()
+
+            if prev is not None and str(prev["recorded_date"]) > rec_date:
+                # Never overwrite a newer grade with an older bulletin/email
+                continue
+
+            was_already_failing = prev is not None and int(prev["is_below_average"]) == 1
+            await self.conn.execute(
+                """
+                INSERT INTO school_grades
+                (document_id, subject, subject_norm, grade_text, grade_numeric, term, term_norm, comment_es, is_below_average, recorded_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(subject_norm, term_norm) DO UPDATE SET
+                    document_id = COALESCE(excluded.document_id, school_grades.document_id),
+                    subject = excluded.subject,
+                    grade_text = excluded.grade_text,
+                    grade_numeric = excluded.grade_numeric,
+                    term = excluded.term,
+                    comment_es = COALESCE(NULLIF(TRIM(excluded.comment_es), ''), school_grades.comment_es),
+                    is_below_average = excluded.is_below_average,
+                    recorded_date = excluded.recorded_date
+                WHERE excluded.recorded_date >= school_grades.recorded_date
+                """,
+                (
+                    document_id,
+                    subject,
+                    subj_norm,
+                    grade_text,
+                    g.grade_numeric,
+                    term,
+                    term_norm,
+                    g.comment_es,
+                    1 if g.is_below_average else 0,
+                    rec_date,
+                    now_iso,
+                ),
+            )
+            saved += 1
+            if g.is_below_average and not was_already_failing:
+                newly_failing.append(g)
+        if saved:
+            await self.conn.commit()
+        return saved, newly_failing
+
+    async def list_school_grades(self, term: str | None = None) -> list[dict[str, Any]]:
+        if term:
+            async with self.conn.execute(
+                """
+                SELECT * FROM school_grades
+                WHERE term_norm = ?
+                ORDER BY subject ASC
+                """,
+                (re.sub(r"\s+", " ", term.strip().lower()),),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+        async with self.conn.execute(
+            """
+            SELECT * FROM school_grades
+            ORDER BY term DESC, subject ASC
+            """
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def record_school_event(
+        self,
+        document_id: int | None,
+        event: Any,
+        source_uid: str | None = None,
+    ) -> int:
+        ev_id, _ = await self.record_school_event_with_status(
+            document_id, event, source_uid=source_uid
+        )
+        return ev_id
+
+    async def record_school_event_with_status(
+        self,
+        document_id: int | None,
+        event: Any,
+        source_uid: str | None = None,
+    ) -> tuple[int, bool]:
+        """Atomically insert/upsert school event and return (id, is_new)."""
+        if source_uid:
+            async with self.conn.execute(
+                "SELECT id FROM school_events WHERE source_uid = ?", (source_uid,)
+            ) as cur:
+                existed = (await cur.fetchone()) is not None
+            async with self.conn.execute(
+                """
+                INSERT INTO school_events
+                (document_id, source_uid, event_type, title_es, event_date, summary_es, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_uid) DO UPDATE SET
+                    event_type = excluded.event_type,
+                    title_es = excluded.title_es,
+                    event_date = excluded.event_date,
+                    summary_es = excluded.summary_es
+                RETURNING id
+                """,
+                (
+                    document_id,
+                    source_uid,
+                    str(event.event_type),
+                    str(event.title_es),
+                    event.event_date,
+                    str(event.summary_es or ""),
+                    _now_iso(),
+                ),
+            ) as cur:
+                row = await cur.fetchone()
+            await self.conn.commit()
+            assert row is not None
+            return int(row["id"]), not existed
+
+        cur = await self.conn.execute(
+            """
+            INSERT INTO school_events
+            (document_id, source_uid, event_type, title_es, event_date, summary_es, created_at)
+            VALUES (?, NULL, ?, ?, ?, ?, ?)
+            """,
+            (
+                document_id,
+                str(event.event_type),
+                str(event.title_es),
+                event.event_date,
+                str(event.summary_es or ""),
+                _now_iso(),
+            ),
+        )
+        await self.conn.commit()
+        assert cur.lastrowid is not None
+        return int(cur.lastrowid), True
+
+    async def list_upcoming_school_events(
+        self, today_iso: str, limit: int = 12
+    ) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM school_events
+            WHERE event_date IS NOT NULL AND event_date >= ?
+              AND event_type IN ('exam', 'homework', 'trip', 'meeting')
+            ORDER BY event_date ASC, id ASC
+            LIMIT ?
+            """,
+            (today_iso[:10], limit),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_recent_school_events(
+        self, event_types: tuple[str, ...] | None = None, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        if event_types:
+            placeholders = ",".join("?" for _ in event_types)
+            async with self.conn.execute(
+                f"""
+                SELECT * FROM school_events
+                WHERE event_type IN ({placeholders})
+                ORDER BY COALESCE(event_date, substr(created_at, 1, 10)) DESC, id DESC
+                LIMIT ?
+                """,
+                (*event_types, limit),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+        async with self.conn.execute(
+            """
+            SELECT * FROM school_events
+            ORDER BY COALESCE(event_date, substr(created_at, 1, 10)) DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]

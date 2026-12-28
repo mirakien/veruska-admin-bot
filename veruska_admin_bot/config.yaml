@@ -1,5 +1,5 @@
 name: "Assistant Admin Veruska"
-version: "0.3.2"
+version: "0.4.0"
 slug: "veruska_admin_bot"
 description: "Assistant personnel administratif Telegram pour Veruska (Barcelone) avec traduction catalan/espagnol, archivage Google Drive, filet anti-suppression Gmail et escalade discrète vers Karim."
 arch:
@@ -24,6 +24,7 @@ options:
   karim_weekly_digest: true
   enable_voice_replies: true
   enable_morning_brief: true
+  esemtia_ical_url: ""
   initial_lookback_days: 7
 schema:
   telegram_bot_token: password
@@ -38,4 +39,5 @@ schema:
   karim_weekly_digest: bool
   enable_voice_replies: bool
   enable_morning_brief: bool
+  esemtia_ical_url: str?
   initial_lookback_days: int(1,30)

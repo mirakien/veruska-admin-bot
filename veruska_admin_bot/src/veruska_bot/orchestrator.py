@@ -89,6 +89,7 @@ class AdminOrchestrator:
         calendar: CalendarSync | None,
         ha: HomeAssistantBridge | None,
         notify_veruska: Callable[..., Awaitable[Any]],
+        notify_karim_school: Callable[..., Awaitable[Any]] | None = None,
         lookback_days: int = 7,
         timezone: str = "Europe/Madrid",
     ) -> None:
@@ -99,6 +100,7 @@ class AdminOrchestrator:
         self.calendar = calendar
         self.ha = ha
         self.notify_veruska = notify_veruska
+        self.notify_karim_school = notify_karim_school
         self.lookback_days = lookback_days
         self.timezone = timezone
         self._poll_lock = asyncio.Lock()
@@ -257,6 +259,56 @@ class AdminOrchestrator:
             await self.db.mark_task_escalated(tid, local_now.isoformat())
         return tid
 
+    async def _persist_school_data_and_notify(
+        self,
+        doc_id: int,
+        triage: TriageResult,
+        doc_date: str,
+        source_prefix: str,
+        *,
+        silent: bool = False,
+    ) -> int:
+        from veruska_bot.models import SchoolEventEntry
+
+        grades = list(triage.school_grades or [])
+        events = list(triage.school_events or [])
+        grades_saved, newly_failing = (
+            await self.db.upsert_school_grades(doc_id, grades, recorded_date=doc_date)
+            if grades
+            else (0, [])
+        )
+        new_absences: list[Any] = []
+        for ev in events:
+            ev_key = f"ev:{ev.event_type}:{ev.event_date or doc_date}:{ev.title_es.strip().lower()[:80]}"
+            _, is_new = await self.db.record_school_event_with_status(
+                doc_id, ev, source_uid=ev_key
+            )
+            if is_new and ev.event_type == "absence":
+                new_absences.append(ev)
+        if not events and triage.category in ("07_Escuela_Aythana", "07_Colegio_y_Familia"):
+            await self.db.record_school_event_with_status(
+                doc_id,
+                SchoolEventEntry(
+                    event_type="message",
+                    title_es=triage.title_es,
+                    event_date=triage.due_date or doc_date,
+                    summary_es=triage.summary_es,
+                ),
+                source_uid=f"{source_prefix}:msg",
+            )
+
+        if not silent and self.notify_karim_school is not None and (newly_failing or new_absences):
+            try:
+                await self.notify_karim_school(
+                    title_es=triage.title_es,
+                    summary_es=triage.summary_es,
+                    failing_grades=newly_failing,
+                    absences=new_absences,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed sending Karim school alert: %s", exc)
+        return grades_saved
+
     async def poll_gmail_once(
         self,
         now: datetime,
@@ -397,6 +449,9 @@ class AdminOrchestrator:
             if not is_trash and triage.extracted_profile is not None:
                 for p_key, p_val in triage.extracted_profile.to_non_empty_dict().items():
                     await self.db.set_profile_field(p_key, p_val, source_doc_id=doc_id, overwrite=False)
+            await self._persist_school_data_and_notify(
+                doc_id, triage, msg_doc_date, f"email:{msg.message_id}", silent=silent
+            )
             await self.db.record_processed_email(
                 msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
                 triage.classification, triage.urgency, triage.summary_es, doc_id,
@@ -560,6 +615,9 @@ class AdminOrchestrator:
         if triage.extracted_profile is not None:
             for p_key, p_val in triage.extracted_profile.to_non_empty_dict().items():
                 await self.db.set_profile_field(p_key, p_val, source_doc_id=doc_id, overwrite=False)
+        grades_saved = await self._persist_school_data_and_notify(
+            doc_id, triage, doc_date, f"paper:{doc_id}", silent=False
+        )
 
         price_hike_pct: int | None = None
         if triage.amount is not None and (
@@ -620,4 +678,5 @@ class AdminOrchestrator:
             "calendar_added": bool(cal_event_id),
             "can_reply": bool(triage.contact_email),
             "price_hike_pct": price_hike_pct,
+            "grades_saved": grades_saved,
         }
