@@ -54,7 +54,7 @@ def test_load_settings_from_env_file_fallback(tmp_path: Path, monkeypatch):
 
 
 def test_triage_result_coerces_invalid_due_date_and_categories():
-    assert len(DRIVE_CATEGORIES) == 10
+    assert len(DRIVE_CATEGORIES) == 11
     assert "03_Ayuntamiento_y_Generalitat" in DRIVE_CATEGORIES
     res = TriageResult(
         classification="action_needed",

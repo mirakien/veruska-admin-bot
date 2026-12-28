@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 DRIVE_CATEGORIES: tuple[str, ...] = (
+    "00_Documentos_Importantes",
     "01_Salud_y_Seguros",
     "02_Hacienda_e_Impuestos",
     "03_Ayuntamiento_y_Generalitat",
@@ -48,6 +49,7 @@ class TriageResult(BaseModel):
     amount: float | None = None
     currency: str | None = None
     due_date: str | None = None
+    expiry_date: str | None = None
     iban_or_payment_ref: str | None = None
     contact_email: str | None = None
     is_subscription_renewal: bool = False
@@ -55,7 +57,7 @@ class TriageResult(BaseModel):
     phishing_reasons: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
 
-    @field_validator("due_date", mode="before")
+    @field_validator("due_date", "expiry_date", mode="before")
     @classmethod
     def _validate_iso_due_date(cls, value: object) -> str | None:
         if value is None:

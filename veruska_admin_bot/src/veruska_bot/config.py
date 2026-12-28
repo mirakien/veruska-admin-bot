@@ -33,6 +33,8 @@ class Settings(BaseModel):
     enable_alexa_alerts: bool = False
     ha_alexa_notify_service: str | None = None
     karim_weekly_digest: bool = True
+    enable_voice_replies: bool = True
+    enable_morning_brief: bool = True
 
     data_dir: Path = Field(default_factory=lambda: Path("/data") if Path("/data").exists() else Path("data"))
 
@@ -93,6 +95,8 @@ def load_settings(
         "ENABLE_ALEXA_ALERTS": "enable_alexa_alerts",
         "HA_ALEXA_NOTIFY_SERVICE": "ha_alexa_notify_service",
         "KARIM_WEEKLY_DIGEST": "karim_weekly_digest",
+        "ENABLE_VOICE_REPLIES": "enable_voice_replies",
+        "ENABLE_MORNING_BRIEF": "enable_morning_brief",
         "DATA_DIR": "data_dir",
     }
     for env_key, field_name in env_map.items():
@@ -109,7 +113,12 @@ def load_settings(
         merged.setdefault("ha_base_url", "http://supervisor/core/api")
         merged.setdefault("ha_token", supervisor_token)
 
-    for bool_field in ("enable_alexa_alerts", "karim_weekly_digest"):
+    for bool_field in (
+        "enable_alexa_alerts",
+        "karim_weekly_digest",
+        "enable_voice_replies",
+        "enable_morning_brief",
+    ):
         if bool_field in merged:
             merged[bool_field] = _parse_bool(merged[bool_field])
 
