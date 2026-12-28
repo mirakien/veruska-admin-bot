@@ -16,7 +16,7 @@ class Settings(BaseModel):
     veruska_telegram_id: int
     karim_telegram_id: int
     gemini_api_key: str
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-helium"
     google_token_json: str | None = None
 
     timezone: str = "Europe/Madrid"

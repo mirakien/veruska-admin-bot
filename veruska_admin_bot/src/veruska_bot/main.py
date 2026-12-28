@@ -57,6 +57,16 @@ def sync_google_token_option(token_path: Path, token_json_option: str | None) ->
     return True
 
 
+async def reset_failures_if_model_changed(db: Database, current_model: str) -> bool:
+    """Clear dead-lettered email failures when the configured Gemini model changes (or on first model tracking)."""
+    prev = await db.get_state("last_gemini_model")
+    if prev != current_model:
+        await db.clear_email_failures()
+        await db.set_state("last_gemini_model", current_model)
+        return True
+    return False
+
+
 def _build_google_services(auth: GoogleAuthManager, db: Database, timezone: str):
     gmail = GmailService(auth.build_service("gmail", "v1"))
     drive = DriveArchiver(auth.build_service("drive", "v3"))
@@ -72,6 +82,8 @@ async def run_bot() -> None:
 
     db = Database(settings.db_path)
     await db.connect()
+    if await reset_failures_if_model_changed(db, settings.gemini_model):
+        logger.info("Gemini model changed to %s: cleared previous email failure counters.", settings.gemini_model)
 
     ai = AIEngine(api_key=settings.gemini_api_key, model=settings.gemini_model)
     ha = (

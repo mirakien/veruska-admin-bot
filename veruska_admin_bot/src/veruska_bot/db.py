@@ -235,6 +235,10 @@ class Database:
             row = await cur.fetchone()
             return int(row["fail_count"]) if row else 0
 
+    async def clear_email_failures(self) -> None:
+        await self.conn.execute("DELETE FROM email_failures")
+        await self.conn.commit()
+
     async def record_processed_email(
         self,
         gmail_message_id: str,

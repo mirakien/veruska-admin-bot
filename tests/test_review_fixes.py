@@ -322,3 +322,31 @@ async def test_finding_11_weekly_stats_normalizes_madrid_since_iso_to_utc(tmp_pa
         assert stats["archived_count"] == 1
     finally:
         await db.close()
+
+
+async def test_model_change_resets_email_failures_and_defaults_to_gemini_helium(tmp_path: Path):
+    from veruska_bot.config import Settings
+    from veruska_bot.main import reset_failures_if_model_changed
+
+    s = Settings(
+        telegram_bot_token="t",
+        veruska_telegram_id=1,
+        karim_telegram_id=2,
+        gemini_api_key="k",
+    )
+    assert s.gemini_model == "gemini-helium"
+
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        for _ in range(3):
+            await db.record_email_failure("m-404", "404 model deprecated")
+        assert "m-404" in await db.list_known_email_ids(max_failures=3)
+        assert await reset_failures_if_model_changed(db, "gemini-2.5-flash") is True
+        assert await reset_failures_if_model_changed(db, "gemini-2.5-flash") is False
+        for _ in range(3):
+            await db.record_email_failure("m-404", "404 model deprecated")
+        assert await reset_failures_if_model_changed(db, "gemini-helium") is True
+        assert "m-404" not in await db.list_known_email_ids(max_failures=3)
+    finally:
+        await db.close()
