@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -124,6 +124,84 @@ def build_followup_keyboard(draft_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🔁 Relanzar email", callback_data=f"fup_retry:{draft_id}"),
                 InlineKeyboardButton("✅ Ya respondieron", callback_data=f"fup_done:{draft_id}"),
             ]
+        ]
+    )
+
+
+TUTORIAL_PAGES: dict[str, str] = {
+    "home": (
+        "📖 <b>¡Hola Veruska! Guía súper fácil</b>\n\n"
+        "No tienes que recordar nada de memoria.\n"
+        "Toca cualquier botón de abajo para ver qué puedo hacer por ti 👇\n\n"
+        "💡 <i>También puedes pulsar <b>🔊 Escuchar guía</b> si prefieres que te lo cuente por voz.</i>"
+    ),
+    "pagos": (
+        "💰 <b>1. Facturas, Pagos y Gastos</b>\n\n"
+        "✨ <b>Lo que hago solo:</b>\n"
+        "• Guardo tus facturas en Google Drive (¡aunque borres el correo!).\n"
+        "• Te aviso antes de cada fecha límite y si una factura sube mucho.\n\n"
+        "👉 <b>Qué puedes pedirme:</b>\n"
+        "• /pendientes — Ver qué falta por pagar y copiar el IBAN en 1 toque\n"
+        "• /gastos — Ver cuánto llevas gastado este mes\n"
+        "• O pregúntame: <i>«¿Cuál es mi próxima factura?»</i>"
+    ),
+    "colegio": (
+        "🎒 <b>2. Colegio y Notas (Esemtia)</b>\n\n"
+        "✨ <b>Lo que hago por tus hijas:</b>\n"
+        "• Traduzco los avisos en catalán a español súper claro.\n"
+        "• Guardo notas, exámenes, deberes y ausencias por separado.\n\n"
+        "👉 <b>Qué puedes hacer:</b>\n"
+        "• /notas — Ver los boletines con estrellas y avisos\n"
+        "• /colegio — Próximos exámenes, deberes y mensajes\n"
+        "• Envíame una 📸 <b>captura o PDF</b> de Esemtia y lo guardo todo\n"
+        "• Dime por voz: <i>«Escribe al colegio que hoy no puede ir»</i> (lo redacto en catalán)"
+    ),
+    "fotos": (
+        "📸 <b>3. Fotos, Cartas y Notas de Voz</b>\n\n"
+        "✨ <b>Sin leer textos largos:</b>\n"
+        "• Saca una 📸 <b>foto</b> a cualquier carta de papel (banco, médico, Ayuntamiento, NIE) y te digo en 3 líneas qué es.\n"
+        "• Mándame una 🎤 <b>nota de voz</b> y te respondo por escrito y por audio.\n\n"
+        "👉 <b>Buscar un papel guardado:</b>\n"
+        "• /buscar seguro (o escribe: <i>«envíame mi contrato»</i>)"
+    ),
+    "correos": (
+        "✉️ <b>4. Escribir Correos y Tus Datos</b>\n\n"
+        "✨ <b>Redacto correos formales por ti:</b>\n"
+        "• Dime: <i>«Escribe a CaixaBank y adjunta mi NIE»</i>.\n"
+        "• Te enseño el borrador y <b>no envío nada</b> sin que pulses <b>📤 Enviar email</b>.\n"
+        "• Si no contestan en 5 días, te aviso para relanzarlo.\n\n"
+        "👉 <b>Tus datos y ayuda:</b>\n"
+        "• /perfil — Copiar tu NIE, CatSalut o teléfono en 1 toque\n"
+        "• Botón <b>📩 Pasar a Karim</b> — Le manda el tema con el documento"
+    ),
+}
+
+TUTORIAL_AUDIO_SCRIPT = (
+    "Hola Veruska, soy tu asistente administrativo. "
+    "No tienes que preocuparte ni leer textos largos. "
+    "Yo vigilo tu correo y guardo todas tus facturas y cartas en tu Google Drive, incluso si las borras, "
+    "y te traduzco todo del catalán a español sencillo. "
+    "Puedes mandarme una foto de cualquier carta en papel o del boletín del colegio, "
+    "enviarme una nota de voz para preguntarme qué tienes pendiente o pedirme que escriba un correo formal "
+    "al banco o al colegio. "
+    "Y abajo a la izquierda en el botón Menú tienes accesos rápidos para ver tus pendientes, notas, colegio y gastos."
+)
+
+
+def build_tutorial_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("💰 Facturas y Pagos", callback_data="tut:pagos"),
+                InlineKeyboardButton("🎒 Colegio y Notas", callback_data="tut:colegio"),
+            ],
+            [
+                InlineKeyboardButton("📸 Fotos y Voz", callback_data="tut:fotos"),
+                InlineKeyboardButton("✉️ Correos y Datos", callback_data="tut:correos"),
+            ],
+            [
+                InlineKeyboardButton("🔊 Escuchar guía por voz", callback_data="tut:audio"),
+            ],
         ]
     )
 
@@ -290,6 +368,7 @@ class TelegramAssistant:
     def register_handlers(self, app: Application) -> None:
         self.bind_bot(app.bot)
         app.add_handler(CommandHandler(["start", "ayuda"], self.cmd_help))
+        app.add_handler(CommandHandler(["tutorial", "guia", "como", "menu"], self.cmd_tutorial))
         app.add_handler(CommandHandler(["pendientes", "facturas", "tareas"], self.cmd_pendientes))
         app.add_handler(CommandHandler("buscar", self.cmd_buscar))
         app.add_handler(CommandHandler("resumen", self.cmd_resumen))
@@ -303,6 +382,25 @@ class TelegramAssistant:
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, self.handle_media))
         app.add_handler(MessageHandler(filters.VOICE, self.handle_voice))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text))
+
+    @staticmethod
+    async def register_bot_commands(bot: Any) -> None:
+        """Populate Telegram's native Menu button so Veruska never needs to memorize commands."""
+        commands = [
+            BotCommand("tutorial", "📖 Guía fácil: qué puedo hacer por ti"),
+            BotCommand("pendientes", "📌 Facturas y tareas pendientes"),
+            BotCommand("notas", "🎓 Notas del colegio (Esemtia)"),
+            BotCommand("colegio", "🎒 Exámenes, deberes y avisos"),
+            BotCommand("gastos", "💸 Resumen de gastos del mes"),
+            BotCommand("perfil", "🪪 Mis datos (NIE, CatSalut...)"),
+            BotCommand("buscar", "🔍 Buscar un documento guardado"),
+            BotCommand("resumen", "🌙 Resumen de la semana"),
+            BotCommand("status", "🤖 Estado del asistente"),
+        ]
+        try:
+            await bot.set_my_commands(commands)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed setting Telegram bot command menu: %s", exc)
 
     # --- Outbound notification hooks called by Orchestrator & Scheduler ---
 
@@ -565,18 +663,29 @@ class TelegramAssistant:
             return
         if uid == self.settings.karim_telegram_id:
             await update.message.reply_text(
-                "👋 Mode filet de sécurité actif pour Karim.\n"
-                "Vous ne recevrez que les urgences non traitées, les dossiers transférés par Veruska et les alertes techniques.\n"
-                "Commande utile : /status"
+                "👋 Mode filet de sécurité actif pour Karim.\n\n"
+                "Commandes utiles :\n"
+                "• /status — Santé du bot & Gmail\n"
+                "• /scan 30 — Rattrapage silencieux (1 à 90 jours)\n"
+                "• /notas · /colegio — Suivi école (Esemtia)\n"
+                "• /gastos — Dépenses du mois\n"
+                "• /tutorial — Voir le tutoriel interactif de Veruska"
             )
             return
         await update.message.reply_text(
-            "👋 ¡Hola Veruska! Soy tu asistente administrativo.\n\n"
-            "• Guardo tus correos importantes y facturas en tu Google Drive automáticamente (aunque los borres).\n"
-            "• Traduzco todo lo que llega en catalán a español sencillo.\n"
-            "• Puedes enviarme una 📸 foto o PDF de cualquier carta en papel.\n"
-            "• Puedes enviarme un 🎤 mensaje de voz para preguntarme algo o redactar una respuesta.\n\n"
-            "Comandos rápidos: /pendientes · /notas · /colegio · /gastos · /perfil · /buscar <palabra>"
+            TUTORIAL_PAGES["home"],
+            parse_mode="HTML",
+            reply_markup=build_tutorial_keyboard(),
+        )
+
+    async def cmd_tutorial(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid = self._is_authorized(update)
+        if uid is None or not update.message:
+            return
+        await update.message.reply_text(
+            TUTORIAL_PAGES["home"],
+            parse_mode="HTML",
+            reply_markup=build_tutorial_keyboard(),
         )
 
     async def cmd_pendientes(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1358,6 +1467,30 @@ class TelegramAssistant:
         parts = query.data.split(":", 1)
         action = parts[0]
         target = parts[1] if len(parts) > 1 else ""
+
+        if action == "tut":
+            if target == "audio":
+                await query.answer("🎧 Preparando guía por voz...")
+                ok = await self._send_tts_audio(
+                    context.bot, uid, TUTORIAL_AUDIO_SCRIPT, title="Guía de tu asistente"
+                )
+                if not ok:
+                    await context.bot.send_message(
+                        chat_id=uid,
+                        text="😅 No pude preparar el audio ahora mismo, pero puedes tocar los botones de arriba para verlo paso a paso.",
+                    )
+                return
+            page_html = TUTORIAL_PAGES.get(target, TUTORIAL_PAGES["home"])
+            await query.answer()
+            try:
+                await query.edit_message_text(
+                    page_html,
+                    parse_mode="HTML",
+                    reply_markup=build_tutorial_keyboard(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Tutorial page edit skipped (likely unchanged): %s", exc)
+            return
 
         if action == "done":
             tid = int(target)

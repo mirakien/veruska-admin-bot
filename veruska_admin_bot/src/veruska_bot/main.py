@@ -262,6 +262,7 @@ async def run_bot() -> None:
 
     await app.initialize()
     await app.start()
+    await TelegramAssistant.register_bot_commands(app.bot)
     assert app.updater is not None
     await app.updater.start_polling(drop_pending_updates=False)
     logger.info("Assistant Admin Veruska démarré (long-polling actif).")
