@@ -43,6 +43,7 @@ _ATTACH_HINT_RE = re.compile(
     r"(?<!\w)(?:nie|tie|pasaporte|padr[oó]n|empadronamiento|catsalut|tsi|seguro|n[oó]mina|factura|contrato)(?!\w)",
     re.IGNORECASE,
 )
+_EMAIL_ADDR_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 
 def build_veruska_task_keyboard(task_id: int, can_reply: bool = False) -> InlineKeyboardMarkup:
@@ -106,9 +107,12 @@ def build_draft_keyboard(draft_id: int, has_email: bool) -> InlineKeyboardMarkup
     return InlineKeyboardMarkup(
         [
             [
+                InlineKeyboardButton("📧 Poner email destinatario", callback_data=f"set_to:{draft_id}"),
+            ],
+            [
                 InlineKeyboardButton("✏️ Cambiar algo", callback_data=f"edit:{draft_id}"),
                 InlineKeyboardButton("❌ Cerrar", callback_data=f"cancel:{draft_id}"),
-            ]
+            ],
         ]
     )
 
@@ -822,6 +826,44 @@ class TelegramAssistant:
             await self._revise_and_show_draft(message, draft_id, text or "", voice_bytes)
             return
 
+        # 2b. If user is supplying a destination email for a draft
+        if uid in self._pending_manual_email_draft:
+            draft_id = self._pending_manual_email_draft.pop(uid)
+            match = _EMAIL_ADDR_RE.search(text or "")
+            if not match:
+                self._pending_manual_email_draft[uid] = draft_id
+                await message.reply_text(
+                    "📧 No encontré una dirección de correo válida. Escríbela así, por ejemplo: <code>gestor@caixabank.es</code>",
+                    parse_mode="HTML",
+                )
+                return
+            to_email = match.group(0).strip()
+            existing = await self.db.get_draft_reply(draft_id)
+            if not existing:
+                await message.reply_text("No encontré ese borrador.")
+                return
+            await self.db.update_draft_to_email(draft_id, to_email)
+            import json as _json
+
+            att_titles: list[str] = []
+            try:
+                for did_att in _json.loads(existing.get("attachment_doc_ids") or "[]"):
+                    d = await self.db.get_document(int(did_att))
+                    if d:
+                        att_titles.append(str(d["title"]))
+            except (ValueError, TypeError):
+                pass
+            await self._send_draft_preview(
+                message,
+                draft_id,
+                to_email,
+                str(existing["subject"]),
+                str(existing["body_formal"]),
+                str(existing["summary_es"]),
+                attachment_titles=att_titles,
+            )
+            return
+
         # 3. General conversational intent via Gemini
         active = await self.db.list_active_tasks()
         today = datetime.now(ZoneInfo(self.settings.timezone)).date()
@@ -864,6 +906,7 @@ class TelegramAssistant:
                 intent_res.draft_instruction or text or "",
                 voice_bytes,
                 attachment_queries=list(intent_res.attachment_queries or []),
+                raw_text=text or "",
             )
             return
 
@@ -1003,8 +1046,12 @@ class TelegramAssistant:
         instruction: str,
         voice_bytes: bytes | None,
         attachment_queries: list[str] | None = None,
+        raw_text: str = "",
     ) -> None:
-        to_email = await self.db.find_known_sender_email(recipient_query) if recipient_query else None
+        direct_email_match = _EMAIL_ADDR_RE.search(f"{recipient_query} {instruction} {raw_text}")
+        to_email: str | None = direct_email_match.group(0).strip() if direct_email_match else None
+        if not to_email and recipient_query:
+            to_email = await self.db.find_known_sender_email(recipient_query)
         if not to_email and self.gmail and recipient_query:
             try:
                 to_email = await self.gmail.search_sender_by_query(recipient_query)
@@ -1274,11 +1321,20 @@ class TelegramAssistant:
             await context.bot.send_message(chat_id=uid, text="📩 Se lo he pasado a Karim con el documento.")
             return
 
-        if action in ("send", "draft", "edit", "cancel"):
+        if action in ("send", "draft", "edit", "cancel", "set_to"):
             did = int(target)
             draft = await self.db.get_draft_reply(did)
             if not draft or draft["status"] != "pending_confirm":
                 await query.answer("Este borrador ya fue procesado.")
+                return
+            if action == "set_to":
+                self._pending_manual_email_draft[uid] = did
+                await query.answer("Escribe el email destinatario 📧")
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text="📧 Escribe la dirección de correo a la que quieres enviarlo (por ejemplo: <code>gestor@caixabank.es</code>):",
+                    parse_mode="HTML",
+                )
                 return
             if action == "cancel":
                 await self.db.update_draft_status(did, "cancelled")

@@ -617,6 +617,13 @@ class Database:
         )
         await self.conn.commit()
 
+    async def update_draft_to_email(self, draft_id: int, to_email: str) -> None:
+        await self.conn.execute(
+            "UPDATE draft_replies SET to_email = ? WHERE id = ?",
+            (to_email.strip(), draft_id),
+        )
+        await self.conn.commit()
+
     async def mark_draft_sent(
         self,
         draft_id: int,

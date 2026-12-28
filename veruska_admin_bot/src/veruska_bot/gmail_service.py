@@ -484,14 +484,16 @@ class GmailService:
                 meta = (
                     self._client.users()
                     .messages()
-                    .get(userId="me", id=stub["id"], format="metadata", metadataHeaders=["From", "Reply-To"])
+                    .get(userId="me", id=stub["id"], format="metadata", metadataHeaders=["From", "Reply-To", "To"])
                     .execute()
                 )
+                labels = set(meta.get("labelIds") or [])
                 headers = {
                     str(h["name"]).lower(): str(h["value"])
                     for h in (meta.get("payload") or {}).get("headers") or []
                 }
-                for key in ("reply-to", "from"):
+                keys = ("to",) if "SENT" in labels else ("reply-to", "from")
+                for key in keys:
                     _, addr = email.utils.parseaddr(headers.get(key, ""))
                     if addr and not _NOREPLY_RE.search(addr):
                         return addr
