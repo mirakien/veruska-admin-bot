@@ -13,6 +13,7 @@ DRIVE_CATEGORIES: tuple[str, ...] = (
     "04_Banco_y_Finanzas",
     "05_Vivienda_y_Suministros",
     "06_Facturas_y_Pagos",
+    "07_Escuela_Aythana",
     "07_Colegio_y_Familia",
     "08_Trabajo_y_Contratos",
     "09_Suscripciones_y_Compras",

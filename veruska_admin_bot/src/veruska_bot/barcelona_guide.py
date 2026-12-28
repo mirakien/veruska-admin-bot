@@ -68,7 +68,16 @@ _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
         ),
     ),
     (
-        ("generalitat", "gencat", "ensenyament", "escola", "beca"),
+        ("escola", "escuela", "colegio", "col·legi", "ampa", "afa", "menjador", "edubcn", "aythana", "absència", "ausencia escolar"),
+        BureaucracyGuide(
+            name="Escola d'Aythana / Consorci d'Educació de Barcelona",
+            official_url="https://www.edubcn.cat/",
+            checklist=("Autorización firmada (si es salida/excursión)", "Justificante médico o nota (si es ausencia)", "Tarjeta sanitaria TSI (para salidas)"),
+            tip_es="Dime por voz qué quieres contestar al colegio y lo redacto en catalán formal perfecto.",
+        ),
+    ),
+    (
+        ("generalitat", "gencat", "ensenyament", "beca"),
         BureaucracyGuide(
             name="Generalitat de Catalunya",
             official_url="https://web.gencat.cat/",

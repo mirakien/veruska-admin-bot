@@ -927,8 +927,17 @@ class TelegramAssistant:
                 to_email = await self.gmail.search_sender_by_query(recipient_query)
             except Exception:  # noqa: BLE001
                 to_email = None
-        recipient_lang = "ca" if any(w in recipient_query.lower() for w in ("ajuntament", "generalitat", "escola", "gencat")) else "es"
+        recipient_lower = f"{recipient_query} {instruction}".lower()
+        school_keywords = ("escola", "escuela", "colegio", "col·legi", "aythana", "ampa", "afa", "menjador", "maestra", "tutora")
+        is_school = any(w in recipient_lower for w in school_keywords)
         prof = await self.db.get_profile()
+        if not to_email and is_school and prof.get("school_email"):
+            to_email = prof["school_email"]
+        recipient_lang = (
+            "ca"
+            if is_school or any(w in recipient_query.lower() for w in ("ajuntament", "generalitat", "gencat"))
+            else "es"
+        )
         att_doc_ids, att_titles, missing_atts = await self._resolve_attachment_queries(attachment_queries or [])
         try:
             draft_res = await self.ai.compose_formal_reply(

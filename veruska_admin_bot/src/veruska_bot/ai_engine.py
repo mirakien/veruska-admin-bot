@@ -93,6 +93,7 @@ Reglas estrictas:
 7. Detecta si es una renovación automática o fin de prueba gratuita (is_subscription_renewal=true).
 8. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
 9. Si el documento es oficial/personal de Veruska (NIE, padrón, CatSalut/TSI, colegio de Aythana) y muestra claramente sus datos personales, extrae solo los presentes en extracted_profile con claves exactas de: nie, phone, address, catsalut_tsi, school_name, school_class, school_email, child_name. No inventes ni adivines nada.
+10. MODO ESCUELA AYTHANA: todo correo sobre Aythana, colegio, escola, AMPA/AFA, menjador, sortida/excursió, autoritzacions, reunions o absències clasifícalo SIEMPRE en "07_Escuela_Aythana", tradúcelo del catalán a español súper claro y, si incluye fecha/hora de reunión, salida o festivo escolar, rellena calendar_event.
 """
 
 

@@ -5,7 +5,7 @@ from veruska_bot.models import DRIVE_CATEGORIES, TriageResult
 
 def test_vault_category_expiry_date_and_new_settings():
     assert "00_Documentos_Importantes" in DRIVE_CATEGORIES
-    assert len(DRIVE_CATEGORIES) == 11
+    assert len(DRIVE_CATEGORIES) == 12
 
     res = TriageResult(
         classification="info_archive_only",
