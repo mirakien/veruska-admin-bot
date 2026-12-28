@@ -831,6 +831,21 @@ class TelegramAssistant:
         text = f"{header}\n\n💬 En resumen dice: {summary_es}\n\n---\n{body_formal}\n---"
         await message.reply_text(text, reply_markup=build_draft_keyboard(draft_id, has_email=bool(to_email)))
 
+    async def _dismiss_message(self, query: Any, fallback_html: str) -> None:
+        """Delete a resolved card cleanly; fall back to compact strikethrough text if >48h old."""
+        msg = getattr(query, "message", None)
+        delete_fn = getattr(msg, "delete", None)
+        if delete_fn is not None:
+            try:
+                await delete_fn()
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not delete Telegram message (falling back to edit): %s", exc)
+        try:
+            await query.edit_message_text(fallback_html, parse_mode="HTML")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not edit Telegram message after dismiss: %s", exc)
+
     # --- Inline Button Callbacks ---
 
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -853,13 +868,17 @@ class TelegramAssistant:
                     else "Esta tarea ya estaba marcada como hecha 👍"
                 )
                 await query.answer(msg, show_alert=False)
+                await self._dismiss_message(query, f"✅ <b>{html.escape(msg)}</b>")
                 return
             await self.db.update_task_status(tid, "done")
+            await query.answer("¡Genial! Marcado como hecho ✅")
+            await self._dismiss_message(
+                query,
+                f"✅ <b>Hecho:</b> <s>{html.escape(str(task['title_es']))}</s>",
+            )
             if self.ha and task.get("ha_todo_uid"):
                 await self.ha.complete_todo(str(task["ha_todo_uid"]))
             await self._safe_refresh_dashboards()
-            await query.answer("¡Genial! Marcado como hecho ✅")
-            await query.edit_message_reply_markup(reply_markup=None)
             return
 
         if action == "tts":
@@ -995,7 +1014,7 @@ class TelegramAssistant:
 
         if action == "scam_ign":
             await query.answer("Perfecto, ignorado ✅")
-            await query.edit_message_reply_markup(reply_markup=None)
+            await self._dismiss_message(query, "🗑️ <i>Aviso sospechoso ignorado</i>")
             return
 
         if action == "scam_karim":
@@ -1012,17 +1031,21 @@ class TelegramAssistant:
             task = await self.db.get_task(tid)
             if not task or task["status"] in ("done", "handled_by_karim"):
                 await query.answer("Cette tâche est déjà clôturée 👍")
+                await self._dismiss_message(query, "✅ <b>Déjà clôturé</b>")
                 return
             await self.db.update_task_status(tid, "handled_by_karim")
-            if self.ha and task.get("ha_todo_uid"):
-                await self.ha.complete_todo(str(task["ha_todo_uid"]))
-            await self._safe_refresh_dashboards()
             await query.answer("Noté, vous prenez la main ✅")
-            await query.edit_message_reply_markup(reply_markup=None)
+            await self._dismiss_message(
+                query,
+                f"✅ <b>Pris en charge :</b> <s>{html.escape(str(task['title_es']))}</s>",
+            )
             await context.bot.send_message(
                 chat_id=self.settings.veruska_telegram_id,
                 text=f"👍 Tranquila: Karim ya se encarga de «{task['title_es']}».",
             )
+            if self.ha and task.get("ha_todo_uid"):
+                await self.ha.complete_todo(str(task["ha_todo_uid"]))
+            await self._safe_refresh_dashboards()
             return
 
         if action == "k_remind" and uid == self.settings.karim_telegram_id:

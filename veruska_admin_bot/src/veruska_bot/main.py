@@ -70,6 +70,11 @@ async def reset_failures_if_model_changed(db: Database, current_model: str) -> b
     return False
 
 
+def build_telegram_application(token: str):
+    """Build Telegram Application with concurrent updates so /scan never blocks button clicks."""
+    return ApplicationBuilder().token(token).concurrent_updates(True).build()
+
+
 def _build_google_services(auth: GoogleAuthManager, db: Database, timezone: str):
     gmail = GmailService(auth.build_service("gmail", "v1"))
     drive = DriveArchiver(auth.build_service("drive", "v3"))
@@ -132,7 +137,7 @@ async def run_bot() -> None:
         timezone=settings.timezone,
     )
 
-    app = ApplicationBuilder().token(settings.telegram_bot_token).build()
+    app = build_telegram_application(settings.telegram_bot_token)
     assistant.register_handlers(app)
 
     stop_event = asyncio.Event()
