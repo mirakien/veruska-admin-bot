@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import logging
 import re
 import unicodedata
 from typing import Any
@@ -11,6 +12,8 @@ from fpdf import FPDF
 from googleapiclient.http import MediaIoBaseUpload
 
 from veruska_bot.models import DRIVE_CATEGORIES
+
+logger = logging.getLogger(__name__)
 
 
 def sanitize_filename_part(text: str, max_len: int = 40) -> str:
@@ -176,6 +179,13 @@ class DriveArchiver:
 
         return await asyncio.to_thread(_download)
 
+    @staticmethod
+    def _safe_csv_cell(val: object) -> str:
+        text = str(val or "")
+        if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return f"'{text}"
+        return text
+
     async def sync_finance_sheet(
         self,
         rows: list[dict[str, Any]],
@@ -195,32 +205,35 @@ class DriveArchiver:
         for r in rows:
             writer.writerow(
                 [
-                    r.get("doc_date") or "",
-                    r.get("sender_org") or "",
-                    r.get("title_es") or "",
-                    r.get("category") or "",
+                    self._safe_csv_cell(r.get("doc_date")),
+                    self._safe_csv_cell(r.get("sender_org")),
+                    self._safe_csv_cell(r.get("title_es")),
+                    self._safe_csv_cell(r.get("category")),
                     f"{float(r['amount']):.2f}" if r.get("amount") is not None else "",
-                    r.get("currency") or "EUR",
-                    r.get("due_date") or "",
+                    self._safe_csv_cell(r.get("currency") or "EUR"),
+                    self._safe_csv_cell(r.get("due_date")),
                     status_labels.get(str(r.get("status") or ""), str(r.get("status") or "")),
-                    r.get("iban_or_ref") or "",
+                    self._safe_csv_cell(r.get("iban_or_ref")),
                 ]
             )
         csv_bytes = buf.getvalue().encode("utf-8-sig")
 
         def _sync() -> tuple[str, str]:
-            media = MediaIoBaseUpload(io.BytesIO(csv_bytes), mimetype="text/csv", resumable=False)
             if existing_file_id:
-                updated = (
-                    self._client.files()
-                    .update(
-                        fileId=existing_file_id,
-                        media_body=media,
-                        fields="id, webViewLink",
+                try:
+                    media_upd = MediaIoBaseUpload(io.BytesIO(csv_bytes), mimetype="text/csv", resumable=False)
+                    updated = (
+                        self._client.files()
+                        .update(
+                            fileId=existing_file_id,
+                            media_body=media_upd,
+                            fields="id, webViewLink",
+                        )
+                        .execute()
                     )
-                    .execute()
-                )
-                return str(updated["id"]), str(updated.get("webViewLink") or "")
+                    return str(updated["id"]), str(updated.get("webViewLink") or "")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Finance sheet update failed (%s), recreating cleanly.", exc)
 
             root_id = self._find_or_create_folder_sync(self.root_folder_name, None)
             metadata = {
@@ -228,9 +241,10 @@ class DriveArchiver:
                 "mimeType": self.SHEET_MIME,
                 "parents": [root_id],
             }
+            media_new = MediaIoBaseUpload(io.BytesIO(csv_bytes), mimetype="text/csv", resumable=False)
             created = (
                 self._client.files()
-                .create(body=metadata, media_body=media, fields="id, webViewLink")
+                .create(body=metadata, media_body=media_new, fields="id, webViewLink")
                 .execute()
             )
             return str(created["id"]), str(created.get("webViewLink") or "")

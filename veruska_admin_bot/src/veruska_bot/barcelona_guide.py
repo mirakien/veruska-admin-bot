@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 
@@ -13,7 +14,7 @@ class BureaucracyGuide:
 
 _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
     (
-        ("catsalut", "meva salut", "cap ", "ics.gencat", "salut", "sanitaria", "tsi"),
+        ("catsalut", "meva salut", "cap", "ics.gencat", "salut", "tarjeta sanitaria", "tsi"),
         BureaucracyGuide(
             name="CatSalut / La Meva Salut",
             official_url="https://lamevasalut.gencat.cat/",
@@ -22,7 +23,7 @@ _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
         ),
     ),
     (
-        ("extranjer", "cita previa", "policía", "policia", "tie", "nie", "toma de huellas"),
+        ("extranjería", "extranjeria", "cita previa", "policía", "policia", "tie", "nie", "toma de huellas"),
         BureaucracyGuide(
             name="Extranjería / Cita Previa Oficial",
             official_url="https://icp.administracionelectronica.gob.es/",
@@ -31,7 +32,7 @@ _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
         ),
     ),
     (
-        ("ajuntament", "barcelona.cat", "empadron", "padrón", "padron", "ibi ", "bcn"),
+        ("ajuntament", "barcelona.cat", "empadronamiento", "empadronament", "padrón", "padron", "ibi"),
         BureaucracyGuide(
             name="Ajuntament de Barcelona",
             official_url="https://seu.barcelona.cat/",
@@ -40,7 +41,7 @@ _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
         ),
     ),
     (
-        ("agència tributària de catalunya", "atc", "atc.gencat"),
+        ("agència tributària de catalunya", "agencia tributaria de catalunya", "atc", "atc.gencat"),
         BureaucracyGuide(
             name="Agència Tributària de Catalunya (ATC)",
             official_url="https://atc.gencat.cat/",
@@ -79,9 +80,12 @@ _GUIDES: tuple[tuple[tuple[str, ...], BureaucracyGuide], ...] = (
 
 
 def lookup_barcelona_guide(sender_org: str, text: str = "") -> BureaucracyGuide | None:
-    """Return official Spain/Catalonia portal link and document checklist when recognized."""
-    haystack = f" {sender_org} {text} ".lower()
-    for keywords, guide in _GUIDES:
-        if any(kw in haystack for kw in keywords):
-            return guide
+    """Return official Spain/Catalonia portal link and checklist (sender_org matched first)."""
+    for haystack in (sender_org.lower(), text.lower()):
+        if not haystack.strip():
+            continue
+        for keywords, guide in _GUIDES:
+            for kw in keywords:
+                if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", haystack):
+                    return guide
     return None

@@ -215,6 +215,8 @@ async def run_bot() -> None:
                 await scheduler.run_morning_brief_if_due(now)
                 await scheduler.run_expiry_alerts(now)
                 await scheduler.run_weekly_digest_if_due(now)
+                if ha is not None:
+                    await ha.publish_dashboard_sensors(await db.list_active_tasks())
                 if tick_stats.get("ha_synced", 0) > 0 and orchestrator is not None:
                     await orchestrator.refresh_dashboards()
             except Exception:

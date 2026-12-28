@@ -575,14 +575,21 @@ class TelegramAssistant:
                 f"📥 Rattrapage silencieux des {days} derniers jours lancé (sans spammer Veruska)..."
             )
             now = datetime.now(ZoneInfo(self.settings.timezone))
-            stats = await self.orchestrator.backfill_gmail_silently(days, now)
+            try:
+                stats = await self.orchestrator.backfill_gmail_silently(days, now)
+            except Exception as exc:
+                logger.exception("Silent backfill failed")
+                await update.message.reply_text(
+                    f"❌ Échec du rattrapage ({days} jours) : {type(exc).__name__}: {exc}"
+                )
+                return
             await update.message.reply_text(
                 f"✅ Rattrapage terminé ({days} jours)\n\n"
                 f"• 📁 Documents archivés dans Drive : {stats.get('archived', 0)}\n"
                 f"• 📌 Tâches / factures créées : {stats.get('tasks_created', 0)}\n"
                 f"• 🪪 Expirations détectées : {stats.get('expiries_found', 0)}\n"
                 f"• ⚠️ Erreurs : {stats.get('errors', 0)}\n\n"
-                "📊 Google Sheet `Control_Facturas_Veruska` et capteurs Home Assistant mis à jour."
+                "📊 Google Sheet Control_Facturas_Veruska et capteurs Home Assistant mis à jour."
             )
 
     async def _search_and_send_docs(
@@ -723,8 +730,8 @@ class TelegramAssistant:
             bio.name = "explicacion.wav"
             await bot.send_audio(chat_id=chat_id, audio=bio, filename="explicacion.wav", title=title)
             return True
-        except AIAnalysisError as exc:
-            logger.warning("TTS synthesis failed: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TTS synthesis or send_audio failed: %s", exc)
             return False
 
     async def _compose_and_show_draft(
@@ -905,6 +912,15 @@ class TelegramAssistant:
                 explanation = (
                     "No pude generar una explicación más detallada ahora mismo. "
                     "Si quieres, pulsa «📩 Pasar a Karim» para que lo revise contigo."
+                )
+            sender_org = str(doc.get("sender_org") or "") if doc else ""
+            guide = lookup_barcelona_guide(sender_org, f"{task['title_es']} {task['description_es']}")
+            if guide:
+                papers = ", ".join(guide.checklist)
+                explanation += (
+                    f"\n\n🏛️ Guía {guide.name}\n"
+                    f"📋 Papeles útiles: {papers}\n"
+                    f"🔗 Web oficial: {guide.official_url}"
                 )
             await context.bot.send_message(chat_id=uid, text=f"💡 Explicación paso a paso:\n\n{explanation}")
             return

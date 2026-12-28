@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import mimetypes
 from collections.abc import Awaitable, Callable
@@ -49,6 +50,7 @@ class AdminOrchestrator:
         self.notify_veruska = notify_veruska
         self.lookback_days = lookback_days
         self.timezone = timezone
+        self._poll_lock = asyncio.Lock()
 
     def _compute_grace_if_short_notice(
         self, triage: TriageResult, now: datetime
@@ -158,6 +160,22 @@ class AdminOrchestrator:
         )
 
     async def poll_gmail_once(
+        self,
+        now: datetime,
+        *,
+        lookback_days_override: int | None = None,
+        max_results: int = 100,
+        silent: bool = False,
+    ) -> dict[str, Any]:
+        async with self._poll_lock:
+            return await self._poll_gmail_locked(
+                now,
+                lookback_days_override=lookback_days_override,
+                max_results=max_results,
+                silent=silent,
+            )
+
+    async def _poll_gmail_locked(
         self,
         now: datetime,
         *,
@@ -336,6 +354,10 @@ class AdminOrchestrator:
                 needs_initial_alert=(not silent) and (not should_notify_now),
                 task_kind=task_kind,
             )
+            # For historical silent backfill, suppress immediate alert storm for already-overdue old bills
+            if silent and triage.due_date and triage.due_date[:10] < doc_date:
+                await self.db.mark_reminder_stage_sent(task_id, "OVERDUE")
+                await self.db.mark_task_escalated(task_id, local_now.isoformat())
             stats["tasks_created"] += 1
             await self._maybe_create_appointment_prep_task(doc_id, triage, local_now)
 

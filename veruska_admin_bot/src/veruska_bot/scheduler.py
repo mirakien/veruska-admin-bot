@@ -176,6 +176,10 @@ class SchedulerEngine:
         local_now: datetime,
         tz: ZoneInfo,
     ) -> str | None:
+        if task.get("task_kind") == "prep_reminder":
+            # Eve prep reminder ("Mañana tienes...") should ONLY fire on the prep day itself
+            return "D0" if (due_dt is not None and due_dt == today) else None
+
         if due_dt is not None:
             days_left = (due_dt - today).days
             if days_left < 0:

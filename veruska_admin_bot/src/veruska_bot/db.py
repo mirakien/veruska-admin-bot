@@ -711,7 +711,13 @@ class Database:
             WHERE status IN ('pending', 'snoozed')
               AND due_date IS NOT NULL
               AND due_date <= ?
-            ORDER BY due_date ASC, urgency DESC
+            ORDER BY due_date ASC,
+                CASE urgency
+                    WHEN 'critical' THEN 0
+                    WHEN 'high' THEN 1
+                    WHEN 'medium' THEN 2
+                    ELSE 3
+                END ASC
             """,
             (today_iso[:10],),
         ) as cur:

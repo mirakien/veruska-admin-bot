@@ -312,7 +312,10 @@ class AIEngine:
             audio = getattr(interaction, "output_audio", None)
             if audio is None or not getattr(audio, "data", None):
                 raise AIAnalysisError("Gemini TTS devolvió audio vacío.")
-            return base64.b64decode(audio.data)
+            wav_bytes = base64.b64decode(audio.data)
+            if not wav_bytes:
+                raise AIAnalysisError("Gemini TTS devolvió audio vacío.")
+            return wav_bytes
 
         try:
             return await asyncio.to_thread(_synth)
