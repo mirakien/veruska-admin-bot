@@ -16,6 +16,7 @@ from veruska_bot.calendar_sync import CalendarSync
 from veruska_bot.config import load_settings
 from veruska_bot.db import Database
 from veruska_bot.drive_archiver import DriveArchiver
+from veruska_bot.esemtia_ical import sync_esemtia_ical_feed
 from veruska_bot.gmail_service import GmailService
 from veruska_bot.google_auth import GoogleAuthError, GoogleAuthManager, GoogleTransientError
 from veruska_bot.ha_bridge import HomeAssistantBridge
@@ -167,6 +168,7 @@ async def run_bot() -> None:
                     calendar=calendar,
                     ha=ha,
                     notify_veruska=assistant.send_veruska_new_item,
+                    notify_karim_school=assistant.send_karim_school_alert,
                     lookback_days=settings.initial_lookback_days,
                     timezone=settings.timezone,
                 )
@@ -223,6 +225,24 @@ async def run_bot() -> None:
                 await scheduler.run_expiry_alerts(now)
                 await scheduler.run_sent_email_followups(now)
                 await scheduler.run_weekly_digest_if_due(now)
+                if settings.esemtia_ical_url:
+                    last_ical = await db.get_state("last_esemtia_ical_sync")
+                    should_sync_ical = True
+                    if last_ical:
+                        try:
+                            elapsed_s = (now - datetime.fromisoformat(last_ical)).total_seconds()
+                            should_sync_ical = elapsed_s >= 3600
+                        except ValueError:
+                            should_sync_ical = True
+                    if should_sync_ical:
+                        await sync_esemtia_ical_feed(
+                            settings.esemtia_ical_url,
+                            db,
+                            calendar,
+                            now,
+                            timezone=settings.timezone,
+                        )
+                        await db.set_state("last_esemtia_ical_sync", now.isoformat())
                 if ha is not None:
                     monthly = await db.get_monthly_spending(now.strftime("%Y-%m"))
                     await ha.publish_dashboard_sensors(

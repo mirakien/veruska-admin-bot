@@ -35,6 +35,7 @@ class Settings(BaseModel):
     karim_weekly_digest: bool = True
     enable_voice_replies: bool = True
     enable_morning_brief: bool = True
+    esemtia_ical_url: str | None = None
 
     data_dir: Path = Field(default_factory=lambda: Path("/data") if Path("/data").exists() else Path("data"))
 
@@ -97,6 +98,7 @@ def load_settings(
         "KARIM_WEEKLY_DIGEST": "karim_weekly_digest",
         "ENABLE_VOICE_REPLIES": "enable_voice_replies",
         "ENABLE_MORNING_BRIEF": "enable_morning_brief",
+        "ESEMTIA_ICAL_URL": "esemtia_ical_url",
         "DATA_DIR": "data_dir",
     }
     for env_key, field_name in env_map.items():
