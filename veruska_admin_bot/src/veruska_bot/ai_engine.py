@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+import re
 from typing import Any, TypeVar
 
 from google import genai
@@ -42,9 +45,10 @@ Reglas estrictas:
    - "appointment": cita médica (CatSalut/clínica), colegio, entrega importante, vuelo o evento con fecha y hora.
 3. Escoge UNA categoría exacta de esta lista: {_CATEGORIES_LIST}.
 4. summary_es: máximo 2 frases MUY cortas y claras, siempre tuteando ("tú", nunca "usted"), pensadas para leerse en 3 segundos sin esfuerzo.
-5. due_date: formato exacto YYYY-MM-DD si existe fecha límite clara; si no, null.
-6. Detecta si es una renovación automática o fin de prueba gratuita (is_subscription_renewal=true).
-7. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
+5. due_date: formato exacto YYYY-MM-DD si existe fecha límite de pago/trámite; si no, null.
+6. expiry_date: formato exacto YYYY-MM-DD si el documento tiene fecha de caducidad o renovación de contrato/seguro/NIE/pasaporte/tarjeta sanitaria/garantía (y clasifica NIE, pasaporte, TSI, contratos clave, pólizas y garantías en "00_Documentos_Importantes").
+7. Detecta si es una renovación automática o fin de prueba gratuita (is_subscription_renewal=true).
+8. Si el documento tiene un email real de contacto (distinto de no-reply), ponlo en contact_email.
 """
 
 
@@ -60,9 +64,13 @@ class AIEngine:
         api_key: str,
         model: str = "gemini-helium",
         fallback_model: str | None = None,
+        tts_model: str = "gemini-3.8-flash-lite-tts",
         client: Any | None = None,
+        tts_client: Any | None = None,
     ) -> None:
         self.model = model
+        self.tts_model = tts_model
+        self._api_key = api_key
         if fallback_model is not None:
             self.fallback_model: str | None = fallback_model
         elif model == "gemini-3.5-flash-lite":
@@ -70,6 +78,7 @@ class AIEngine:
         else:
             self.fallback_model = "gemini-3.5-flash-lite"
         self._client = client if client is not None else genai.Client(api_key=api_key)
+        self._tts_client = tts_client
 
     @staticmethod
     def _is_transient_capacity_error(exc: Exception) -> bool:
@@ -257,3 +266,57 @@ class AIEngine:
             f"Échéance: {due_date or 'aucune'}\nMontant: {amount or 'n/a'} {currency or ''}"
         )
         return await self._generate_text([prompt], system)
+
+    def _get_tts_client(self) -> Any:
+        if self._tts_client is None:
+            self._tts_client = genai.Client(
+                api_key=self._api_key,
+                http_options={"api_version": "v1beta"},
+            )
+        return self._tts_client
+
+    async def synthesize_speech_es(self, text: str, voice: str = "Kore") -> bytes:
+        """Synthesize a warm, calm Spanish audio WAV via Gemini 3.8 Flash-Lite TTS."""
+        # Strip emojis/HTML tags/markdown symbols so TTS reads cleanly
+        clean = re.sub(r"<[^>]+>", " ", text)
+        clean = re.sub(r"https?://\S+", "la web oficial", clean)
+        clean = re.sub(r"[^\w\s.,:;!?¡¿€%()\-/áéíóúüñÁÉÍÓÚÜÑàèòçÀÈÒÇ]", " ", clean)
+        clean = re.sub(r"\s+", " ", clean).strip()[:900]
+        if not clean:
+            raise AIAnalysisError("Texto vacío para síntesis de voz.")
+
+        def _synth() -> bytes:
+            tts = self._get_tts_client()
+            interaction = tts.interactions.create(
+                model=self.tts_model,
+                input=[
+                    {
+                        "type": "user_input",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": clean,
+                                "annotations": [
+                                    {
+                                        "type": "speech_metadata",
+                                        "style": "warm, calm, reassuring friendly Spanish voice",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                response_format={"type": "audio"},
+                generation_config={"speech_config": [{"voice": voice}]},
+            )
+            audio = getattr(interaction, "output_audio", None)
+            if audio is None or not getattr(audio, "data", None):
+                raise AIAnalysisError("Gemini TTS devolvió audio vacío.")
+            return base64.b64decode(audio.data)
+
+        try:
+            return await asyncio.to_thread(_synth)
+        except AIAnalysisError:
+            raise
+        except Exception as exc:
+            raise AIAnalysisError(f"Error llamando a Gemini TTS: {exc}") from exc
