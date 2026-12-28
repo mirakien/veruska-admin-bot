@@ -480,24 +480,27 @@ class TelegramAssistant:
         failing_grades: list[Any],
         absences: list[Any],
     ) -> None:
-        if not self._bot_ref or (not failing_grades and not absences):
+        if not self._bot_ref or not self.settings.karim_telegram_id or (not failing_grades and not absences):
             return
-        lines = [f"🎒 <b>Suivi École Aythana (Esemtia)</b>\n\n📄 <b>{html.escape(title_es)}</b>"]
+        lines = [f"🎒 <b>Suivi École Aythana (Esemtia)</b>\n\n📄 <b>{html.escape(title_es[:140])}</b>"]
         if absences:
             lines.append("\n🚨 <b>Absence(s) signalée(s) :</b>")
             for ab in absences[:5]:
                 when = f" ({html.escape(str(ab.event_date))})" if ab.event_date else ""
-                lines.append(f"• {html.escape(str(ab.title_es))}{when}")
+                lines.append(f"• {html.escape(str(ab.title_es)[:140])}{when}")
         if failing_grades:
             lines.append("\n⚠️ <b>Note(s) à surveiller :</b>")
             for g in failing_grades[:8]:
-                cmt = f" — <i>{html.escape(str(g.comment_es))}</i>" if g.comment_es else ""
-                lines.append(f"• <b>{html.escape(str(g.subject))}</b> : {html.escape(str(g.grade_text))}{cmt}")
+                cmt = f" — <i>{html.escape(str(g.comment_es)[:180])}</i>" if g.comment_es else ""
+                lines.append(
+                    f"• <b>{html.escape(str(g.subject)[:80])}</b> : {html.escape(str(g.grade_text)[:40])}{cmt}"
+                )
         lines.append("\n👉 Commande complète : /notas · /colegio")
-        await self._bot_ref.send_message(
-            chat_id=self.settings.karim_telegram_id,
-            text="\n".join(lines),
-            parse_mode="HTML",
+        await self._send_html_chunked(
+            lambda chunk: self._bot_ref.send_message(
+                chat_id=self.settings.karim_telegram_id, text=chunk, parse_mode="HTML"
+            ),
+            lines,
         )
 
     async def send_veruska_weekly_digest(self, weekly: dict[str, Any]) -> None:
@@ -722,6 +725,22 @@ class TelegramAssistant:
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
     @staticmethod
+    async def _send_html_chunked(send_fn: Any, lines: list[str], max_len: int = 3900) -> None:
+        chunk: list[str] = []
+        chunk_len = 0
+        for line in lines:
+            add_len = len(line) + (1 if chunk else 0)
+            if chunk and chunk_len + add_len > max_len:
+                await send_fn("\n".join(chunk))
+                chunk = [line]
+                chunk_len = len(line)
+            else:
+                chunk.append(line)
+                chunk_len += add_len
+        if chunk:
+            await send_fn("\n".join(chunk))
+
+    @staticmethod
     def _grade_badge(row: dict[str, Any]) -> str:
         if row.get("is_below_average"):
             return "⚠️"
@@ -729,7 +748,7 @@ class TelegramAssistant:
         if num is not None and float(num) >= 8.0:
             return "🌟"
         txt = str(row.get("grade_text") or "").upper()
-        if any(tok in txt for tok in ("AE", "AN", "EXCEL", "NOTABLE", "SOBRESAL")):
+        if re.search(r"(?<!\w)(?:AE|AN)(?!\w)|EXCEL|NOTABLE|SOBRESAL", txt):
             return "🌟"
         return "✅"
 
@@ -747,7 +766,7 @@ class TelegramAssistant:
             )
             return
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for r in rows[:30]:
+        for r in rows[:40]:
             term = str(r.get("term") or "Evaluación general").strip() or "Evaluación general"
             grouped.setdefault(term, []).append(r)
 
@@ -756,12 +775,15 @@ class TelegramAssistant:
             lines.append(f"\n📘 <b>{html.escape(term)}</b>")
             for r in items:
                 badge = self._grade_badge(r)
-                subj = html.escape(str(r["subject"]))
-                grade = html.escape(str(r["grade_text"]))
+                subj = html.escape(str(r["subject"])[:80])
+                grade = html.escape(str(r["grade_text"])[:40])
                 lines.append(f"{badge} <b>{subj}</b>: {grade}")
                 if r.get("comment_es"):
-                    lines.append(f"   💬 <i>{html.escape(str(r['comment_es']))}</i>")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+                    lines.append(f"   💬 <i>{html.escape(str(r['comment_es'])[:280])}</i>")
+        await self._send_html_chunked(
+            lambda chunk: update.message.reply_text(chunk, parse_mode="HTML"),
+            lines,
+        )
 
     async def cmd_colegio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)
@@ -788,20 +810,23 @@ class TelegramAssistant:
             for ev in upcoming:
                 icon = type_icons.get(str(ev["event_type"]), "📅")
                 d_str = f" — <b>{html.escape(str(ev['event_date']))}</b>" if ev.get("event_date") else ""
-                lines.append(f"{icon} {html.escape(str(ev['title_es']))}{d_str}")
+                lines.append(f"{icon} {html.escape(str(ev['title_es'])[:140])}{d_str}")
         if absences:
             lines.append("\n🚨 <b>Ausencias recientes:</b>")
             for ab in absences:
                 d_str = f" ({html.escape(str(ab['event_date']))})" if ab.get("event_date") else ""
-                lines.append(f"• {html.escape(str(ab['title_es']))}{d_str}")
+                lines.append(f"• {html.escape(str(ab['title_es'])[:140])}{d_str}")
         if messages:
             lines.append("\n📬 <b>Últimos avisos traducidos:</b>")
             for m in messages:
-                lines.append(f"• <b>{html.escape(str(m['title_es']))}</b>")
+                lines.append(f"• <b>{html.escape(str(m['title_es'])[:140])}</b>")
                 if m.get("summary_es"):
                     lines.append(f"  {html.escape(str(m['summary_es'])[:160])}")
         lines.append("\n🎓 Ver notas: /notas")
-        await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+        await self._send_html_chunked(
+            lambda chunk: update.message.reply_text(chunk, parse_mode="HTML"),
+            lines,
+        )
 
     async def cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid = self._is_authorized(update)

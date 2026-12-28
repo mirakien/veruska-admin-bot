@@ -232,17 +232,19 @@ async def run_bot() -> None:
                         try:
                             elapsed_s = (now - datetime.fromisoformat(last_ical)).total_seconds()
                             should_sync_ical = elapsed_s >= 3600
-                        except ValueError:
+                        except (ValueError, TypeError):
                             should_sync_ical = True
                     if should_sync_ical:
-                        await sync_esemtia_ical_feed(
+                        synced = await sync_esemtia_ical_feed(
                             settings.esemtia_ical_url,
                             db,
                             calendar,
                             now,
                             timezone=settings.timezone,
                         )
-                        await db.set_state("last_esemtia_ical_sync", now.isoformat())
+                        # Only advance hourly throttle if fetch succeeded AND calendar was ready
+                        if synced is not None and calendar is not None:
+                            await db.set_state("last_esemtia_ical_sync", now.isoformat())
                 if ha is not None:
                     monthly = await db.get_monthly_spending(now.strftime("%Y-%m"))
                     await ha.publish_dashboard_sensors(

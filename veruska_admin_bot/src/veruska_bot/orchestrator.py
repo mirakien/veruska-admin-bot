@@ -272,17 +272,21 @@ class AdminOrchestrator:
 
         grades = list(triage.school_grades or [])
         events = list(triage.school_events or [])
-        grades_saved = (
+        grades_saved, newly_failing = (
             await self.db.upsert_school_grades(doc_id, grades, recorded_date=doc_date)
             if grades
-            else 0
+            else (0, [])
         )
-        for idx, ev in enumerate(events):
-            await self.db.record_school_event(
-                doc_id, ev, source_uid=f"{source_prefix}:ev:{idx}"
+        new_absences: list[Any] = []
+        for ev in events:
+            ev_key = f"ev:{ev.event_type}:{ev.event_date or doc_date}:{ev.title_es.strip().lower()[:80]}"
+            _, is_new = await self.db.record_school_event_with_status(
+                doc_id, ev, source_uid=ev_key
             )
-        if not events and triage.category == "07_Escuela_Aythana":
-            await self.db.record_school_event(
+            if is_new and ev.event_type == "absence":
+                new_absences.append(ev)
+        if not events and triage.category in ("07_Escuela_Aythana", "07_Colegio_y_Familia"):
+            await self.db.record_school_event_with_status(
                 doc_id,
                 SchoolEventEntry(
                     event_type="message",
@@ -293,19 +297,16 @@ class AdminOrchestrator:
                 source_uid=f"{source_prefix}:msg",
             )
 
-        if not silent and self.notify_karim_school is not None:
-            failing_grades = [g for g in grades if g.is_below_average]
-            absences = [ev for ev in events if ev.event_type == "absence"]
-            if failing_grades or absences:
-                try:
-                    await self.notify_karim_school(
-                        title_es=triage.title_es,
-                        summary_es=triage.summary_es,
-                        failing_grades=failing_grades,
-                        absences=absences,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed sending Karim school alert: %s", exc)
+        if not silent and self.notify_karim_school is not None and (newly_failing or new_absences):
+            try:
+                await self.notify_karim_school(
+                    title_es=triage.title_es,
+                    summary_es=triage.summary_es,
+                    failing_grades=newly_failing,
+                    absences=new_absences,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed sending Karim school alert: %s", exc)
         return grades_saved
 
     async def poll_gmail_once(

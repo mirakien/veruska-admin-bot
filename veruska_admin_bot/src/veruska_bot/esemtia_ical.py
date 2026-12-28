@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import re
+import socket
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -18,6 +20,17 @@ logger = logging.getLogger(__name__)
 
 MAX_ICAL_BYTES = 2 * 1024 * 1024  # 2 MB safety cap
 
+_BLOCKED_HOSTS = frozenset(
+    {
+        "localhost",
+        "supervisor",
+        "homeassistant",
+        "hassio",
+        "metadata.google.internal",
+        "metadata",
+    }
+)
+_ICAL_UNESCAPE_RE = re.compile(r"\\([nN,;\\])")
 _EXAM_RE = re.compile(r"(?<!\w)(?:ex[aà]men(?:es|s)?|prova|control|avaluaci[oó]|evaluaci[oó]n)(?!\w)", re.IGNORECASE)
 _HOMEWORK_RE = re.compile(r"(?<!\w)(?:deures|deberes|tasca|tarea|entrega|treball|trabajo)(?!\w)", re.IGNORECASE)
 _TRIP_RE = re.compile(r"(?<!\w)(?:excursi[oó]n?|sortida|salida|col[oò]nies|visita|teatre|museu)(?!\w)", re.IGNORECASE)
@@ -35,6 +48,21 @@ class ParsedIcalEvent:
     location: str | None = None
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return bool(ip.is_global) and not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
 def _is_safe_ical_url(url: str) -> bool:
     raw = (url or "").strip()
     if not raw:
@@ -42,29 +70,46 @@ def _is_safe_ical_url(url: str) -> bool:
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https"):
         return False
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in ("localhost", "supervisor", "homeassistant"):
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in _BLOCKED_HOSTS or host.endswith((".local", ".internal")):
         return False
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            return False
+        ipaddress.ip_address(host)
+        return _is_public_ip(host)
+    except ValueError:
+        return True
+
+
+async def _dns_resolves_only_public(url: str) -> bool:
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return _is_public_ip(host)
     except ValueError:
         pass
-    return True
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    return all(_is_public_ip(str(info[4][0])) for info in infos)
 
 
 def _unescape_ical_text(val: str) -> str:
-    # Unescape RFC 5545 text escapes carefully
-    out = val.replace("\\n", "\n").replace("\\N", "\n")
-    out = out.replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
-    return out.strip()
+    return _ICAL_UNESCAPE_RE.sub(
+        lambda m: "\n" if m.group(1) in ("n", "N") else m.group(1),
+        val,
+    ).strip()
 
 
-def _parse_ical_dt(raw: str, timezone: str) -> tuple[str, str] | None:
-    """Return (YYYY-MM-DD, ISO start_iso) or None if malformed."""
+def _parse_ical_dt(raw: str, timezone: str, tzid: str | None = None) -> tuple[str, str] | None:
+    """Return (YYYY-MM-DD, ISO start_iso in target timezone) or None if malformed."""
     val = raw.strip()
-    tz = ZoneInfo(timezone)
+    target_tz = ZoneInfo(timezone)
     if re.fullmatch(r"\d{8}", val):
         try:
             d = date(int(val[0:4]), int(val[4:6]), int(val[6:8]))
@@ -78,18 +123,35 @@ def _parse_ical_dt(raw: str, timezone: str) -> tuple[str, str] | None:
         y, mo, da, hh, mm, ss, zulu = m.groups()
         dt = datetime(int(y), int(mo), int(da), int(hh), int(mm), int(ss))
         if zulu == "Z":
-            dt = dt.replace(tzinfo=UTC).astimezone(tz)
+            dt = dt.replace(tzinfo=UTC).astimezone(target_tz)
+        elif tzid:
+            try:
+                src_tz = ZoneInfo(tzid.strip().strip('"'))
+            except ZoneInfoNotFoundError:
+                src_tz = target_tz
+            dt = dt.replace(tzinfo=src_tz).astimezone(target_tz)
         else:
-            dt = dt.replace(tzinfo=tz)
+            dt = dt.replace(tzinfo=target_tz)
         return dt.date().isoformat(), dt.isoformat()
     except ValueError:
         return None
+
+
+def _extract_tzid(key_part: str) -> str | None:
+    for param in key_part.split(";")[1:]:
+        if "=" in param:
+            pk, pv = param.split("=", 1)
+            if pk.strip().upper() == "TZID":
+                return pv.strip().strip('"')
+    return None
 
 
 def _classify_ical_event(title: str, description: str) -> SchoolEventType:
     combined = f"{title} {description}"
     if _EXAM_RE.search(combined):
         return "exam"
+    if _TRIP_RE.search(title):
+        return "trip"
     if _HOMEWORK_RE.search(combined):
         return "homework"
     if _TRIP_RE.search(combined):
@@ -98,35 +160,41 @@ def _classify_ical_event(title: str, description: str) -> SchoolEventType:
 
 
 def parse_ical_events(ics_text: str, timezone: str = "Europe/Madrid") -> list[ParsedIcalEvent]:
-    """Parse VEVENT blocks from an RFC 5545 .ics string with line unfolding."""
+    """Parse VEVENT blocks from an RFC 5545 .ics string with line unfolding & VALARM isolation."""
     if not ics_text:
         return []
-    # RFC 5545 line unfolding: CRLF or LF followed by single space/tab
     unfolded = re.sub(r"\r?\n[ \t]", "", ics_text)
     lines = re.split(r"\r?\n", unfolded)
 
     events: list[ParsedIcalEvent] = []
     in_event = False
-    props: dict[str, str] = {}
+    subcomponent_depth = 0
+    props: dict[str, tuple[str, str | None]] = {}
 
     for line in lines:
-        stripped = line.strip()
-        if stripped == "BEGIN:VEVENT":
+        upper_stripped = line.strip().upper()
+        if upper_stripped == "BEGIN:VEVENT":
             in_event = True
+            subcomponent_depth = 0
             props = {}
             continue
-        if stripped == "END:VEVENT" and in_event:
+        if upper_stripped == "END:VEVENT" and in_event:
             in_event = False
-            start_parsed = _parse_ical_dt(props.get("DTSTART", ""), timezone)
-            summary = _unescape_ical_text(props.get("SUMMARY", ""))
+            subcomponent_depth = 0
+            start_raw, start_tzid = props.get("DTSTART", ("", None))
+            start_parsed = _parse_ical_dt(start_raw, timezone, tzid=start_tzid)
+            summary = _unescape_ical_text(props.get("SUMMARY", ("", None))[0])
             if not start_parsed or not summary:
                 continue
             event_date, start_iso = start_parsed
-            end_parsed = _parse_ical_dt(props.get("DTEND", ""), timezone) if props.get("DTEND") else None
-            end_iso = end_parsed[1] if end_parsed else None
-            desc = _unescape_ical_text(props.get("DESCRIPTION", ""))
-            loc = _unescape_ical_text(props.get("LOCATION", "")) or None
-            uid = props.get("UID", "").strip() or f"{event_date}:{summary[:60]}"
+            end_iso: str | None = None
+            if "DTEND" in props:
+                end_raw, end_tzid = props["DTEND"]
+                end_parsed = _parse_ical_dt(end_raw, timezone, tzid=end_tzid)
+                end_iso = end_parsed[1] if end_parsed else None
+            desc = _unescape_ical_text(props.get("DESCRIPTION", ("", None))[0])
+            loc = _unescape_ical_text(props.get("LOCATION", ("", None))[0]) or None
+            uid = props.get("UID", ("", None))[0].strip() or f"{event_date}:{summary[:60]}"
             events.append(
                 ParsedIcalEvent(
                     uid=uid,
@@ -140,12 +208,20 @@ def parse_ical_events(ics_text: str, timezone: str = "Europe/Madrid") -> list[Pa
                 )
             )
             continue
-        if not in_event or ":" not in line:
+        if not in_event:
+            continue
+        if upper_stripped.startswith("BEGIN:"):
+            subcomponent_depth += 1
+            continue
+        if upper_stripped.startswith("END:"):
+            subcomponent_depth = max(0, subcomponent_depth - 1)
+            continue
+        if subcomponent_depth > 0 or ":" not in line:
             continue
         key_part, val_part = line.split(":", 1)
         base_key = key_part.split(";", 1)[0].strip().upper()
         if base_key in ("UID", "DTSTART", "DTEND", "SUMMARY", "DESCRIPTION", "LOCATION"):
-            props[base_key] = val_part
+            props[base_key] = (val_part, _extract_tzid(key_part))
 
     return events
 
@@ -158,31 +234,62 @@ async def sync_esemtia_ical_feed(
     *,
     timezone: str = "Europe/Madrid",
     http_client: httpx.AsyncClient | None = None,
-) -> int:
-    """Fetch an optional Esemtia iCal URL, store upcoming events in SQLite and Google Calendar."""
+    verify_dns: bool | None = None,
+) -> int | None:
+    """Fetch an optional Esemtia iCal URL, store upcoming events in SQLite and Google Calendar.
+
+    Returns synced event count on success, or None if validation/network/size check failed.
+    """
     if not _is_safe_ical_url(url):
         logger.warning("Skipping unsafe or empty Esemtia iCal URL.")
-        return 0
+        return None
+
+    do_dns = (http_client is None) if verify_dns is None else verify_dns
+    if do_dns and not await _dns_resolves_only_public(url):
+        logger.warning("Blocked Esemtia iCal URL resolving to non-public IP.")
+        return None
 
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
     try:
-        resp = await client.get(url.strip())
-        resp.raise_for_status()
-        raw_bytes = resp.content
-        if len(raw_bytes) > MAX_ICAL_BYTES:
-            logger.warning("Esemtia iCal feed exceeded 2 MB safety cap (%s bytes).", len(raw_bytes))
-            return 0
-        ics_text = resp.text or raw_bytes.decode("utf-8", errors="replace")
+        if hasattr(client, "stream") and callable(client.stream):
+            async with client.stream("GET", url.strip()) as resp:
+                resp.raise_for_status()
+                cl_hdr = resp.headers.get("content-length") if getattr(resp, "headers", None) else None
+                if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_ICAL_BYTES:
+                    logger.warning("Esemtia iCal Content-Length exceeded 2 MB cap (%s).", cl_hdr)
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > MAX_ICAL_BYTES:
+                        logger.warning("Esemtia iCal stream exceeded 2 MB safety cap.")
+                        return None
+                    chunks.append(chunk)
+                ics_text = b"".join(chunks).decode("utf-8", errors="replace")
+        else:
+            resp = await client.get(url.strip())
+            resp.raise_for_status()
+            raw_bytes = resp.content
+            if len(raw_bytes) > MAX_ICAL_BYTES:
+                logger.warning("Esemtia iCal feed exceeded 2 MB safety cap (%s bytes).", len(raw_bytes))
+                return None
+            ics_text = resp.text or raw_bytes.decode("utf-8", errors="replace")
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed fetching Esemtia iCal feed: %s", exc)
-        return 0
+        return None
     finally:
         if owns_client:
             await client.aclose()
 
-    parsed = parse_ical_events(ics_text, timezone=timezone)
-    tz = ZoneInfo(timezone)
+    try:
+        parsed = parse_ical_events(ics_text, timezone=timezone)
+        tz = ZoneInfo(timezone)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed parsing Esemtia iCal feed: %s", exc)
+        return None
+
     today = now.astimezone(tz).date()
     min_d = (today - timedelta(days=1)).isoformat()
     max_d = (today + timedelta(days=180)).isoformat()

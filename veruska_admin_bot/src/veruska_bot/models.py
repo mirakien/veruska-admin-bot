@@ -46,24 +46,32 @@ Urgency = Literal["low", "medium", "high", "critical"]
 
 
 _FAILING_GRADE_RE = re.compile(
-    r"(?<!\w)(?:na|no\s+assolit|insuficien(?:t|te)|suspens[oa]?|necesita\s+mejorar|cal\s+millorar)(?!\w)",
+    r"(?<!\w)(?:na|nm|no\s+assolit|no\s+assoliment|no\s+superat|no\s+satisfactori|"
+    r"insuficien(?:t|te)|suspens[oa]?|necesita\s+mejorar|cal\s+millorar)(?!\w)",
     re.IGNORECASE,
 )
+_PASSING_GRADE_RE = re.compile(
+    r"(?<!\w)(?:ae|an|as|assolit|notable|excel·?lent|sobresaliente|aprobado|aprovat|suficien(?:t|te)|b[eé])(?!\w)",
+    re.IGNORECASE,
+)
+_NUMERIC_IN_TEXT_RE = re.compile(r"(?<!\d)(\d+(?:[.,]\d+)?)(?:\s*(?:/|sobre)\s*10)?(?!\d)", re.IGNORECASE)
 
 
 def is_failing_grade(grade_text: str | None, grade_numeric: float | None) -> bool:
-    """Detect Catalan (NA/No assolit/Insuficient) or numeric (<5.0) below-average school grades."""
+    """Detect Catalan (NA/No assoliment/Insuficient) or numeric (<5.0) below-average school grades."""
+    text = (grade_text or "").strip()
+    if text and _FAILING_GRADE_RE.search(text):
+        return True
     if grade_numeric is not None:
         return float(grade_numeric) < 5.0
-    text = (grade_text or "").strip()
     if not text:
         return False
-    if _FAILING_GRADE_RE.search(text):
-        return True
-    m = re.match(r"^(\d+(?:[.,]\d+)?)(?:\s*/\s*10)?$", text)
+    m = _NUMERIC_IN_TEXT_RE.search(text)
     if m:
         try:
-            return float(m.group(1).replace(",", ".")) < 5.0
+            val = float(m.group(1).replace(",", "."))
+            if 0.0 <= val <= 10.0:
+                return val < 5.0
         except ValueError:
             return False
     return False
@@ -81,6 +89,11 @@ class SchoolGradeEntry(BaseModel):
     def _sync_below_average(self) -> SchoolGradeEntry:
         if is_failing_grade(self.grade_text, self.grade_numeric):
             self.is_below_average = True
+        elif not _FAILING_GRADE_RE.search(self.grade_text or "") and (
+            (self.grade_numeric is not None and float(self.grade_numeric) >= 5.0)
+            or bool(_PASSING_GRADE_RE.search(self.grade_text or ""))
+        ):
+            self.is_below_average = False
         return self
 
 

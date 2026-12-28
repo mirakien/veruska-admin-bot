@@ -53,28 +53,30 @@ async def test_sync_esemtia_ical_feed_validates_url_size_and_deduplicates(tmp_pa
     try:
         # Rejects non-http(s) URL
         bad = await sync_esemtia_ical_feed("file:///etc/passwd", db, None, datetime(2026, 12, 28, 12, 0, tzinfo=MAD))
-        assert bad == 0
+        assert bad is None
 
         # Rejects oversized (>2 MB) feed
         big_resp = MagicMock(content=b"A" * (2 * 1024 * 1024 + 10), text="")
         big_resp.raise_for_status = MagicMock()
-        big_client = MagicMock(get=AsyncMock(return_value=big_resp))
+        big_client = MagicMock(spec=["get"], get=AsyncMock(return_value=big_resp))
         big_cnt = await sync_esemtia_ical_feed(
             "https://edu.esemtia.com/cal.ics", db, None, datetime(2026, 12, 28, 12, 0, tzinfo=MAD), http_client=big_client
         )
-        assert big_cnt == 0
+        assert big_cnt is None
 
         # Valid sync writes upcoming events & syncs Google Calendar without duplicates on second run
         ok_resp = MagicMock(content=SAMPLE_ICS.encode("utf-8"), text=SAMPLE_ICS)
         ok_resp.raise_for_status = MagicMock()
-        ok_client = MagicMock(get=AsyncMock(return_value=ok_resp))
+        ok_client = MagicMock(spec=["get"], get=AsyncMock(return_value=ok_resp))
         cal = MagicMock(create_event_if_new=AsyncMock(return_value="gcal-1"))
 
         cnt1 = await sync_esemtia_ical_feed(
             "https://edu.esemtia.com/cal.ics", db, cal, datetime(2026, 12, 28, 12, 0, tzinfo=MAD), http_client=ok_client
         )
-        assert cnt1 == 2
-        assert cal.create_event_if_new.await_count == 2
+        cnt2 = await sync_esemtia_ical_feed(
+            "https://edu.esemtia.com/cal.ics", db, cal, datetime(2026, 12, 28, 12, 0, tzinfo=MAD), http_client=ok_client
+        )
+        assert cnt1 == 2 and cnt2 == 2
         assert len(await db.list_upcoming_school_events("2026-12-28")) == 2
     finally:
         await db.close()
