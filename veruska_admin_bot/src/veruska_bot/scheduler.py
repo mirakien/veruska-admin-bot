@@ -70,7 +70,10 @@ class SchedulerEngine:
         notify_karim: Callable[..., Awaitable[Any]],
         send_veruska_digest: Callable[..., Awaitable[Any]],
         send_karim_digest: Callable[..., Awaitable[Any]],
+        send_veruska_morning: Callable[..., Awaitable[Any]] | None = None,
+        send_veruska_expiry: Callable[..., Awaitable[Any]] | None = None,
         karim_weekly_digest: bool = True,
+        enable_morning_brief: bool = True,
         timezone: str = "Europe/Madrid",
     ) -> None:
         self.db = db
@@ -79,7 +82,10 @@ class SchedulerEngine:
         self.notify_karim = notify_karim
         self.send_veruska_digest = send_veruska_digest
         self.send_karim_digest = send_karim_digest
+        self.send_veruska_morning = send_veruska_morning
+        self.send_veruska_expiry = send_veruska_expiry
         self.karim_weekly_digest = karim_weekly_digest
+        self.enable_morning_brief = enable_morning_brief
         self.timezone = timezone
 
     async def run_reminder_and_escalation_tick(self, now: datetime) -> dict[str, int]:
@@ -227,6 +233,69 @@ class SchedulerEngine:
             await self.send_karim_digest(weekly)
         await self.db.set_state("last_digest_week", week_key)
         return True
+
+    async def run_morning_brief_if_due(self, now: datetime) -> bool:
+        """Send a calm 3-line morning brief at 09:30 ONLY on days with today/overdue items."""
+        if not self.enable_morning_brief or self.send_veruska_morning is None:
+            return False
+        tz = ZoneInfo(self.timezone)
+        local_now = now.astimezone(tz)
+        t = local_now.time().replace(tzinfo=None)
+        if not (time(9, 30) <= t <= time(11, 30)):
+            return False
+        today_iso = local_now.date().isoformat()
+        if await self.db.get_state("last_morning_brief_date") == today_iso:
+            return False
+
+        items = await self.db.get_morning_brief_items(today_iso)
+        if not items:
+            return False
+        try:
+            await self.send_veruska_morning(items, today_iso)
+            await self.db.set_state("last_morning_brief_date", today_iso)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed sending morning brief: %s", exc)
+            return False
+
+    async def run_expiry_alerts(self, now: datetime) -> int:
+        """Alert Veruska at 60, 30, and 7 days before document/contract/ID expiry."""
+        if self.send_veruska_expiry is None:
+            return 0
+        tz = ZoneInfo(self.timezone)
+        local_now = now.astimezone(tz)
+        if not is_within_quiet_daytime(local_now, self.timezone):
+            return 0
+
+        today = local_now.date()
+        sent_count = 0
+        for doc in await self.db.list_expiring_documents():
+            try:
+                exp_d = date.fromisoformat(str(doc["expiry_date"])[:10])
+            except ValueError:
+                continue
+            days_left = (exp_d - today).days
+            if days_left < 0:
+                stage = "EXP-EXPIRED"
+            elif days_left <= 7:
+                stage = "EXP-7"
+            elif days_left <= 30:
+                stage = "EXP-30"
+            elif days_left <= 60:
+                stage = "EXP-60"
+            else:
+                continue
+
+            doc_id = int(doc["id"])
+            if await self.db.has_expiry_stage_sent(doc_id, stage):
+                continue
+            try:
+                await self.send_veruska_expiry(doc=doc, stage=stage, days_left=days_left)
+                await self.db.mark_expiry_stage_sent(doc_id, stage)
+                sent_count += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed sending expiry alert for doc %s: %s", doc_id, exc)
+        return sent_count
 
     async def report_poll_result(
         self,

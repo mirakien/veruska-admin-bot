@@ -9,6 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from veruska_bot.ai_engine import AIAnalysisError, AIEngine
+from veruska_bot.barcelona_guide import lookup_barcelona_guide
 from veruska_bot.calendar_sync import CalendarSync
 from veruska_bot.db import Database
 from veruska_bot.drive_archiver import (
@@ -98,13 +99,82 @@ class AdminOrchestrator:
             primary_file_id, primary_link = sum_fid, sum_link
         return primary_file_id, primary_link
 
-    async def poll_gmail_once(self, now: datetime) -> dict[str, Any]:
+    async def refresh_dashboards(self) -> None:
+        """Best-effort sync of Home Assistant finance sensors and Drive native Google Sheet."""
+        try:
+            active_tasks = await self.db.list_active_tasks()
+            if self.ha is not None:
+                await self.ha.publish_dashboard_sensors(active_tasks)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed refreshing HA dashboard sensors: %s", exc)
+
+        try:
+            finance_rows = await self.db.list_finance_rows()
+            if finance_rows and hasattr(self.drive, "sync_finance_sheet"):
+                existing_id = await self.db.get_state("finance_sheet_file_id")
+                fid, _ = await self.drive.sync_finance_sheet(finance_rows, existing_file_id=existing_id)
+                if fid and fid != existing_id:
+                    await self.db.set_state("finance_sheet_file_id", fid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed refreshing Drive finance Google Sheet: %s", exc)
+
+    async def _maybe_create_appointment_prep_task(
+        self,
+        doc_id: int,
+        triage: TriageResult,
+        local_now: datetime,
+    ) -> None:
+        if triage.classification != "appointment":
+            return
+        appt_date_str = triage.due_date or (
+            triage.calendar_event.start_iso[:10] if triage.calendar_event else None
+        )
+        if not appt_date_str:
+            return
+        try:
+            appt_date = date.fromisoformat(appt_date_str[:10])
+        except ValueError:
+            return
+        prep_date = appt_date - timedelta(days=1)
+        if prep_date < local_now.date():
+            return
+        guide = lookup_barcelona_guide(triage.sender_org, f"{triage.title_es} {triage.summary_es}")
+        if guide:
+            papers = ", ".join(guide.checklist)
+            desc = f"Mañana tienes «{triage.title_es}». Prepara: {papers}."
+        else:
+            desc = f"Mañana tienes «{triage.title_es}». Revisa los papeles que necesitas llevar."
+        await self.db.create_task(
+            document_id=doc_id,
+            title_es=f"Preparar papeles: {triage.title_es}",
+            description_es=desc,
+            category=triage.category,
+            urgency="medium",
+            amount=None,
+            currency=None,
+            due_date=prep_date.isoformat(),
+            created_at=local_now.isoformat(),
+            task_kind="prep_reminder",
+        )
+
+    async def poll_gmail_once(
+        self,
+        now: datetime,
+        *,
+        lookback_days_override: int | None = None,
+        max_results: int = 100,
+        silent: bool = False,
+    ) -> dict[str, Any]:
         tz = ZoneInfo(self.timezone)
         local_now = now.astimezone(tz)
         doc_date = local_now.date().isoformat()
+        effective_days = lookback_days_override or self.lookback_days
 
         stats: dict[str, Any] = {
             "processed": 0,
+            "archived": 0,
+            "tasks_created": 0,
+            "expiries_found": 0,
             "ignored": 0,
             "errors": 0,
             "rescued": 0,
@@ -112,10 +182,13 @@ class AdminOrchestrator:
         }
         known_ids = await self.db.list_known_email_ids(max_failures=3)
         inbox_msgs = await self.gmail.fetch_recent_messages(
-            "inbox", self.lookback_days, skip_ids=known_ids
+            "inbox", effective_days, max_results=max_results, skip_ids=known_ids
         )
         trash_msgs = await self.gmail.fetch_recent_messages(
-            "trash", lookback_days=2, skip_ids=known_ids
+            "trash",
+            lookback_days=min(effective_days, 30) if silent else 2,
+            max_results=max_results,
+            skip_ids=known_ids,
         )
 
         for msg in [*inbox_msgs, *trash_msgs]:
@@ -152,7 +225,7 @@ class AdminOrchestrator:
                     msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
                     triage.classification, triage.urgency, triage.summary_es, None,
                 )
-                if not is_trash:
+                if not is_trash and not silent:
                     await self.notify_veruska(
                         triage=triage,
                         task_id=None,
@@ -199,7 +272,11 @@ class AdminOrchestrator:
                 rfc_message_id=msg.rfc_message_id,
                 detected_language=triage.detected_language,
                 contact_email=contact_email,
+                expiry_date=triage.expiry_date,
             )
+            stats["archived"] += 1
+            if triage.expiry_date:
+                stats["expiries_found"] += 1
             await self.db.record_processed_email(
                 msg.message_id, msg.thread_id, msg.source_box, msg.sender, msg.subject,
                 triage.classification, triage.urgency, triage.summary_es, doc_id,
@@ -237,11 +314,12 @@ class AdminOrchestrator:
             ):
                 ha_uid = await self.ha.add_urgent_todo(triage.title_es, due_date=triage.due_date)
 
-            should_notify_now = (
+            should_notify_now = (not silent) and (
                 triage.urgency in ("high", "critical")
                 or is_trash
                 or is_within_quiet_daytime(local_now, self.timezone)
             )
+            task_kind = "appointment" if triage.classification == "appointment" else "action"
             task_id = await self.db.create_task(
                 document_id=doc_id,
                 title_es=triage.title_es,
@@ -255,8 +333,11 @@ class AdminOrchestrator:
                 ha_todo_uid=ha_uid,
                 calendar_event_id=cal_event_id,
                 created_at=local_now.isoformat(),
-                needs_initial_alert=not should_notify_now,
+                needs_initial_alert=(not silent) and (not should_notify_now),
+                task_kind=task_kind,
             )
+            stats["tasks_created"] += 1
+            await self._maybe_create_appointment_prep_task(doc_id, triage, local_now)
 
             if should_notify_now:
                 await self.notify_veruska(
@@ -270,7 +351,22 @@ class AdminOrchestrator:
                 )
             stats["processed"] += 1
 
+        if stats["tasks_created"] > 0 or silent:
+            await self.refresh_dashboards()
+
         return stats
+
+    async def backfill_gmail_silently(
+        self, lookback_days: int, now: datetime
+    ) -> dict[str, Any]:
+        """Silently archive up to 90 days of Gmail history without spamming Veruska."""
+        clamped_days = max(1, min(90, int(lookback_days)))
+        return await self.poll_gmail_once(
+            now,
+            lookback_days_override=clamped_days,
+            max_results=200,
+            silent=True,
+        )
 
     async def process_paper_document(
         self,
@@ -311,6 +407,7 @@ class AdminOrchestrator:
             searchable_text=searchable,
             detected_language=triage.detected_language,
             contact_email=triage.contact_email,
+            expiry_date=triage.expiry_date,
         )
 
         cal_event_id: str | None = None
@@ -345,7 +442,10 @@ class AdminOrchestrator:
                 ha_todo_uid=ha_uid,
                 calendar_event_id=cal_event_id,
                 created_at=local_now.isoformat(),
+                task_kind="appointment" if triage.classification == "appointment" else "action",
             )
+            await self._maybe_create_appointment_prep_task(doc_id, triage, local_now)
+            await self.refresh_dashboards()
 
         return {
             "triage": triage,
